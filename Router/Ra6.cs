@@ -3,9 +3,9 @@ using System.Net;
 
 namespace Router;
 
-// Everything one Router Advertisement carries, assembled from the delegation the LAN was given. The
-// lifetimes are the remaining ones, as a host counts them down on its own clock; this type only writes
-// what it is handed.
+// Everything one Router Advertisement carries. The caller supplies the prefix and lifetimes: remaining
+// delegation lifetimes for a routed prefix, or fixed lifetimes for a locally assigned one. This type only
+// writes what it is handed.
 public sealed record RaAdvertisement
 {
     // RFC 4861 §4.6.1: the router's link-layer address, so a host can reach it without first asking.
@@ -216,7 +216,7 @@ public static class Ra6
     }
 
     // §4.6.2: prefix length, the on-link (L) and autonomous (A) flags, both lifetimes, and the prefix.
-    // L is what makes the delegated /64 reachable through this router, and A is what lets a host form
+    // L is what makes the advertised /64 reachable through this router, and A is what lets a host form
     // its own address from it.
     private static byte[] PrefixInformation(Dhcp6Prefix prefix, uint valid, uint preferred)
     {

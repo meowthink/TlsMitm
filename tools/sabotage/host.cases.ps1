@@ -1,0 +1,7 @@
+﻿Invoke-Case H1-lowest-wins 'SequenceCompareTo(selected.GetAddressBytes()) < 0' 'SequenceCompareTo(selected.GetAddressBytes()) > 0' 'an interface holding two global unicast addresses gives the lowest'
+Invoke-Case H2-unique-local 'if ((bytes[0] & 0xFE) == 0xFC) continue;' 'if (bytes[0] == 0xFC) continue;' 'a link-local, multicast, unique-local, Teredo, loopback, unspecified or zoned address is never the source'
+Invoke-Case H3-teredo 'address.IsIPv6Teredo ||' 'false ||' 'and the real candidates are still picked from among them'
+Invoke-Case H4-zoned 'address.ScopeId != 0 ||' 'false ||' 'a link-local, multicast, unique-local, Teredo, loopback, unspecified or zoned address is never the source'
+Invoke-Case H5-preferred-absent 'if (preferred is not null && address.Equals(preferred)) return preferred;' 'if (preferred is not null) return preferred;' 'and a held address the interface no longer carries is replaced by the one it does'
+Invoke-Case H6-link-local 'address.IsIPv6LinkLocal ||' 'false ||' 'a link-local, multicast, unique-local, Teredo, loopback, unspecified or zoned address is never the source'
+Invoke-Case H7-address-family 'address.AddressFamily != AddressFamily.InterNetworkV6 ||' 'false ||' 'an interface whose only address is IPv4 gives no source rather than picking it or throwing on it'

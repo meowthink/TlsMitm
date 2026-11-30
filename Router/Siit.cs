@@ -466,7 +466,7 @@ public static class Siit
 
     // RFC 8200 §3's base header plus the two Fragment Header fields §5.1.1 copies into the IPv4 header.
     public readonly record struct V6Header(int Transport, byte Protocol, int DatagramEnd, bool Fragmented,
-        int FragmentOffset, bool MoreFragments, uint Identification);
+        int FragmentOffset, bool MoreFragments, uint Identification, int FragmentHeader);
 
     // The chain §5.1's "Protocol" step walks: "The IPv6 headers HOPOPT (0), IPv6-Route (43), and IPv6-Opts (60)
     // are skipped over during processing as they have no meaning in IPv4. For the first 'next header' that does
@@ -509,6 +509,7 @@ public static class Siit
         var fragmentOffset = 0;
         var moreFragments = false;
         uint fragmentId = 0;
+        var fragmentHeader = 0;
         var hops = 0;
         while (next is NextHopByHop or NextRouting or NextDestination or NextFragment)
         {
@@ -545,6 +546,7 @@ public static class Siit
                 // and the M flag after it, and a 32-bit Identification. §5.1.1's rules take all three into the IPv4
                 // header, whose Flags and Fragment Offset word lays the same 13-bit offset out the same way.
                 fragmented = true;
+                fragmentHeader = offset;
                 var fragmentWord = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 2, 2));
                 fragmentOffset = fragmentWord >> 3;
                 moreFragments = (fragmentWord & 0x01) != 0;
@@ -585,7 +587,7 @@ public static class Siit
             }
         }
 
-        head = new V6Header(offset, next, end, fragmented, fragmentOffset, moreFragments, fragmentId);
+        head = new V6Header(offset, next, end, fragmented, fragmentOffset, moreFragments, fragmentId, fragmentHeader);
         return true;
     }
 

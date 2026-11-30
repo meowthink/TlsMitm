@@ -119,6 +119,12 @@ $n64 = Join-Path $root "tests\nat64check\bin\$Configuration\net10.0\nat64check.e
 $out = & $n64 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) { $failed.Add('nat64check'); Write-Host $out } else { Write-Host 'ok   nat64check' }
 
+# nat66check judges stateful IPv6 masquerade with independent packet builders and checksum validation:
+# both directions, endpoint-independent mappings, timers, ICMPv6 errors and every fragment of a datagram.
+$n66 = Join-Path $root "tests\nat66check\bin\$Configuration\net10.0\nat66check.exe"
+$out = & $n66 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { $failed.Add('nat66check'); Write-Host $out } else { Write-Host 'ok   nat66check' }
+
 # quiccheck pins the QUIC long-header layout the blocker drops on. The version sits immediately after
 # the flags byte; reading it from anywhere else makes every real datagram miss and HTTP/3 walk past.
 $quic = Join-Path $root "tests\quiccheck\bin\$Configuration\net10.0\quiccheck.exe"
@@ -162,4 +168,4 @@ if ($failed.Count -gt 0) {
     exit 1
 }
 $modeCount = ($groups | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
-Write-Host "`n[run-offline] PASS - $modeCount starttlsprobe modes in $($groups.Count) processes + echcheck + natcheck + dns64check + dnsechcheck + nat64check + flowcheck + swapcheck + pcapcheck + certcheck + fwcheck + servcheck + v6check + quiccheck + hellofingerprint + tlsstackcheck + chainprobe floor + no-sni-test"
+Write-Host "`n[run-offline] PASS - $modeCount starttlsprobe modes in $($groups.Count) processes + echcheck + natcheck + dns64check + dnsechcheck + nat64check + nat66check + flowcheck + swapcheck + pcapcheck + certcheck + fwcheck + servcheck + v6check + quiccheck + hellofingerprint + tlsstackcheck + chainprobe floor + no-sni-test"

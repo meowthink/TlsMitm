@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,7 +20,8 @@ Console.WriteLine("[Router] Minimal IPv4 NAT router (WinDivert)");
 Console.WriteLine("[Router] Usage: Router [--lan <ipv4>] [--wan <ipv4>] [--enable-forwarding] [--stop-ics] " +
                   "[--pool <ipv4>/<count>] [--lease <min>] [--udp-timeout <sec>] [--dns <ipv4>] " +
                   "[--scope <cidr>,<pool>/<count>,<router>[,<dns>]] [--no-dhcp] [--no-dns] [--no-v6] " +
-                  "[--pref64 [<ipv6>/<len>]] [--nat64] [--allow-lan-in] [--trace [<count>]] [--stats <sec>]");
+                  "[--lan6 <ipv6>/64] [--pref64 [<ipv6>/<len>]] [--nat64] [--nat66] " +
+                  "[--allow-lan-in] [--trace [<count>]] [--stats <sec>]");
 
 var lanArg = Host.OptionValue(args, "--lan");
 var wanArg = Host.OptionValue(args, "--wan");
@@ -43,6 +46,36 @@ var noDhcp = args.Contains("--no-dhcp");
 var noDns = args.Contains("--no-dns");
 var noV6 = args.Contains("--no-v6");
 var nat64On = args.Contains("--nat64");
+var nat66On = args.Contains("--nat66");
+
+Ula64? lan6 = null;
+if (args.Contains("--lan6"))
+{
+    var lan6Arg = Host.OptionValue(args, "--lan6");
+    lan6 = Ula64.Parse(lan6Arg);
+    if (lan6 is null)
+    {
+        Console.WriteLine($"[Router] --lan6 wants a locally assigned IPv6 /64 in fc00::/7 with no host " +
+                          $"bits set, got '{lan6Arg ?? "(missing)"}'.");
+        return 1;
+    }
+    if (noV6)
+    {
+        Console.WriteLine("[Router] --lan6 configures the IPv6 LAN prefix, which --no-v6 turns off.");
+        return 1;
+    }
+}
+
+if (nat66On && lan6 is null)
+{
+    Console.WriteLine("[Router] --nat66 needs --lan6 <ipv6>/64: the client source prefix is the table's inside realm.");
+    return 1;
+}
+if (nat66On && noV6)
+{
+    Console.WriteLine("[Router] --nat66 with --no-v6 would leave the LAN without the prefix whose clients it translates.");
+    return 1;
+}
 
 // DNS64 is opt-in: a synthesized AAAA is an address nothing can reach until a translator holding the
 // same prefix exists, so turning synthesis on says something about the rest of the configuration. A bare
@@ -217,10 +250,10 @@ else if (lanForwarding == "Disabled" || wanForwarding == "Disabled")
     return 1;
 }
 
-// The same switch for IPv6, and for the same reason: a delegated prefix only carries a client's packet
+// The same switch for IPv6, and for the same reason: an advertised prefix only carries a client's packet
 // once the stack is willing to forward it. Windows keeps the two families' settings apart, so the IPv4
 // line above says nothing about this one. A disabled family is reported rather than refused: the prefix
-// can still be delegated and advertised, and only the forwarding of what hosts then send is lost.
+// can still be advertised, and only the forwarding of what hosts then send is lost.
 if (!noV6)
 {
     var lan6Forwarding = Host.QueryForwarding(lan.IfIdx, "IPv6");
@@ -287,14 +320,38 @@ Console.WriteLine($"[Router] ICS: SharedAccess={ics ?? "unknown"}");
 
 // Opened before any handle, so a WAN without a link-local address or a LAN without one is a line next to
 // the interface listing rather than a task that died in silence. The loop itself starts further down,
-// after every early return: a delegation installed by a run that then refused to start would leave an
-// address behind with nothing behind it.
-var v6 = noV6 ? null : V6Router.Open(wan, lan);
+// after every early return: a LAN address installed by a run that then refused to start would be left
+// behind with nothing behind it.
+var v6 = noV6 ? null : V6Router.Open(wan, lan, lan6);
 
 // Read at the moment a port is picked rather than once at startup, because the socket this program cares
 // most about - the resolver's upstream one - is not bound yet here, and its ephemeral port comes out of the
 // same 49152+16384 span the NAT allocates from.
 var localPorts = new LocalPorts();
+
+Nat66? nat66 = null;
+if (nat66On)
+{
+    if (v6 is null)
+    {
+        Console.WriteLine("[Router] --nat66 needs the IPv6 LAN advertiser, and it did not open.");
+        return 1;
+    }
+    var wan6 = Host.GlobalUnicast(wan.IfIdx);
+    if (wan6 is null)
+    {
+        Console.WriteLine($"[Router] --nat66 needs a global unicast IPv6 address on WAN ifIdx {wan.IfIdx}.");
+        return 1;
+    }
+    nat66 = new Nat66(lan6!, wan6, udpIdle: udpIdle, localPorts: localPorts.Held,
+        otherRealm: nat64On ? key => Siit.IsTranslatable(FromV6Key(key), pref64!) : null);
+    nat66.Expired += (key, natPort, idle) =>
+        Console.WriteLine($"[Router] NAT66 EXPIRE proto={key.Proto} [{FromV6Key(key.ClientIp)}]:{key.ClientPort} " +
+                          $"nat={natPort} idle={idle.TotalMinutes:0.#}min");
+    Console.WriteLine($"[Router] NAT66: {lan6!.Prefix}/{Ula64.Length} -> {wan6}, endpoint-independent TCP/UDP/ICMPv6 " +
+                      $"mappings, UDP {udpIdle.TotalMinutes:0.#} min, ports {Nat66.PortFirst}-65535 preserve parity");
+}
+
 var table = new NatTable(wan.Addr, lan.Addr, lan.Mask, udpIdle: udpIdle, localPorts: localPorts.Held);
 Console.WriteLine($"[Router] NAT: UDP mapping timer {(int)udpIdle.TotalSeconds}s, " +
                   "mapped ports preserve the internal port's parity, and a port this host holds is never mapped");
@@ -469,14 +526,13 @@ if (!noDns && upstream is uint resolver)
 // about, which is the same thing the sniff handle reports as take=.
 // Impostor is excluded so a reinjection is never handed back to be rewritten again: the passthrough path
 // sends a packet on unchanged, and a second pass would send it on again forever.
-// --nat64 is what adds the second family, and the cost is stated rather than hidden: with it on, every
-// forwarded IPv6 TCP, UDP and ICMPv6 packet is taken by this handle and put back, including the ones whose
-// destination is outside the prefix and which Windows used to forward on its own. WinDivert's language
-// matches an IPv6 address exactly, not by prefix, so the prefix test can only live in the loop below.
-// Without the flag the filter is the one the router has been run with.
+// --nat64 adds the IPv6 transport protocols; --nat66 adds every IPv6 packet so extension headers cannot
+// hide a fragment from the translator. With either on, every forwarded IPv6 packet in that set is taken by
+// this handle and put back, including the ones whose destination is outside the translated realm.
+var ipv6Filter = nat66 is null ? "ipv6 and (tcp or udp or icmpv6)" : Nat66.ForwardFilter;
 var filter = $"(ifIdx == {wan.IfIdx} or ifIdx == {lan.IfIdx}) and " +
-             (nat64 is null ? "ip and (tcp or udp or icmp)"
-                             : "(ip and (tcp or udp or icmp) or ipv6 and (tcp or udp or icmpv6))") +
+             (nat64 is null && nat66 is null ? "ip and (tcp or udp or icmp)"
+                                            : $"(ip and (tcp or udp or icmp) or {ipv6Filter})") +
              " and not impostor";
 
 using var cts = new CancellationTokenSource();
@@ -489,6 +545,8 @@ WinDivertHandle? netTrace = null;
 WinDivertHandle? v6ForwardTrace = null;
 WinDivertHandle? v6NetTrace = null;
 WinDivertHandle? v6ReplyHandle = null;
+WinDivertHandle? nat66Reply = null;
+var retired66 = new ConcurrentQueue<WinDivertHandle>();
 // One definition, used by Ctrl+C and by a faulted loop: set the token, then make the driver stop queuing
 // and end whatever call is blocked inside it. The handles are shut down from here rather than from the
 // loops' own finally, because a thread blocked in WinDivertRecv never observes the token: cancellation
@@ -501,6 +559,8 @@ void Abort()
     forwardHandle?.Shutdown(ShutdownMode.Recv);
     replyHandle?.Shutdown(ShutdownMode.Recv);
     v6ReplyHandle?.Shutdown(ShutdownMode.Recv);
+    nat66Reply?.Shutdown(ShutdownMode.Recv);
+    while (retired66.TryDequeue(out var retired)) retired.Shutdown(ShutdownMode.Recv);
     forwardTrace?.Shutdown(ShutdownMode.Recv);
     netTrace?.Shutdown(ShutdownMode.Recv);
     v6ForwardTrace?.Shutdown(ShutdownMode.Recv);
@@ -620,11 +680,11 @@ if (dns is { } dnsResolver && dnsTcp is { } dnsTcpListener)
     _ = Task.Run(() => Services.RunDnsTcp(dnsTcpListener, dnsResolver, lan.AddrText, cts.Token));
 
 // The resolver's IPv6 half, which cannot be opened with the pair above: the address it binds to is the
-// one the delegation installs on the LAN interface, and a bind to an address no interface holds fails.
-// Both families are served by the one DnsServer, so the cache, the upstream socket and the query line are
+// one V6Router installs on the LAN interface, and a bind to an address no interface holds fails. Both
+// families are served by the one DnsServer, so the cache, the upstream socket and the query line are
 // shared rather than doubled, and the answer a v6 client gets is the same one - ECH configuration taken
-// out - that a v4 client gets. The listeners are closed from the same event with a null address:
-// V6Router.Run's finally always reaches Withdraw, so their lifetime is the address's.
+// out - that a v4 client gets. The listeners are closed from the same event with a null address when
+// V6Router.Run's finally takes the LAN address back.
 UdpClient? dnsV6 = null;
 TcpListener? dnsV6Tcp = null;
 if (v6 is { } v6Listener && dns is { } v6Dns)
@@ -857,9 +917,9 @@ if (trace)
     // that may arrive once a minute. `ipv6` is the filter language's name for the family (`ip6` is a bad
     // token), and `icmpv6` is what puts Neighbour Discovery and Packet Too Big on the screen - the two
     // messages a silent v6 path is diagnosed from.
-    v6Sniffer = new WinDivertHandle("ipv6 and (tcp or udp or icmpv6)", Layer.Forward, 100, Flag.Sniff | Flag.RecvOnly);
+    v6Sniffer = new WinDivertHandle(Nat66.ForwardFilter, Layer.Forward, 100, Flag.Sniff | Flag.RecvOnly);
     v6ForwardTrace = v6Sniffer;
-    v6NetSniffer = new WinDivertHandle("inbound and ipv6 and (tcp or udp or icmpv6)", Layer.Network, 100, Flag.Sniff | Flag.RecvOnly);
+    v6NetSniffer = new WinDivertHandle($"inbound and {Nat66.ForwardFilter}", Layer.Network, 100, Flag.Sniff | Flag.RecvOnly);
     v6NetTrace = v6NetSniffer;
     Console.WriteLine($"[Router] Trace on: sniffing the forward layer and the network layer inbound, first {traceCount} packets on each; " +
                       $"the main handle accepts ifIdx {lan.IfIdx} or {wan.IfIdx}");
@@ -869,27 +929,29 @@ if (trace)
     Console.WriteLine("[Router]   [Trace fwd] = what the main handle is offered. [Trace net] = only the LAN subnet's");
     Console.WriteLine("[Router]   packets and the answers to mapped ports, so a client's reply showing on one layer");
     Console.WriteLine("[Router]   and not the other is the capture point, not the decision tree.");
-    // IPv6 has no rewrite to observe, only a forwarding decision, and the two legs are not the two halves
-    // of one path: a forwarded packet is never addressed to this host, so the network layer is never
-    // offered it. Measured on a live run: a client's packet prints once on v6fwd at its egress interface -
-    // the request at the WAN index, the answer at the LAN one - while v6net stays silent for the whole
-    // flow, and a transit packet Windows drops prints on neither leg. The client's own reply is therefore
-    // the end-to-end judge; this pair says where a packet went, not whether the path exists.
+    // The IPv6 trace pair reports what the sniff handles saw. NAT66 can take IPv6 at the forward layer,
+    // but these legs deliberately print no take= verdict; the translated packet's own counters and the
+    // client's reply remain the end-to-end judges.
     Console.WriteLine($"[Router]   [Trace v6fwd] = IPv6 Windows is forwarding, one line per packet at its egress");
     Console.WriteLine("[Router]   interface: a client's request at the WAN index, its answer at the LAN one. A transit");
     Console.WriteLine("[Router]   packet Windows drops prints on neither leg, so the client's reply is the end-to-end");
     Console.WriteLine($"[Router]   judge. [Trace v6net] = IPv6 addressed to this host arriving on the LAN (ifIdx {lan.IfIdx}),");
     Console.WriteLine("[Router]   which is where a client reaching this process' own listener shows. No take= on these");
-    Console.WriteLine("[Router]   two: the main filter is `ip`, IPv4, so it takes no IPv6 packet - the v6 path is");
-    Console.WriteLine("[Router]   Windows' own forwarding plus the on-link route the delegated /64 install brings.");
+    Console.WriteLine(nat66 is null
+        ? "[Router]   two: the main filter is `ip`, IPv4, so the v6 path is Windows' own forwarding plus the " +
+          "on-link route the advertised /64 installs."
+        : "[Router]   two: with --nat66 the main filter takes every IPv6 packet so extension headers cannot " +
+          "hide fragments; these lines remain the sniff handles' view, not a take= verdict.");
     _ = Task.Run(() => Host.TraceLoop(traceHandle, cts.Token, traceCount, "fwd", true,
         lan.Addr, lan.Mask, lan.IfIdx, wan.IfIdx, table.IsMappedPort));
     _ = Task.Run(() => Host.TraceLoop(netTraceHandle, cts.Token, traceCount, "net", false,
         lan.Addr, lan.Mask, lan.IfIdx, wan.IfIdx, table.IsMappedPort));
     _ = Task.Run(() => Host.TraceLoop(v6Sniffer, cts.Token, traceCount, "v6fwd", true,
-        lan.Addr, lan.Mask, lan.IfIdx, wan.IfIdx, table.IsMappedPort, v6: true));
+        lan.Addr, lan.Mask, lan.IfIdx, wan.IfIdx,
+        (proto, port) => table.IsMappedPort(proto, port) || nat66?.IsMappedPort(proto, port) == true, v6: true));
     _ = Task.Run(() => Host.TraceLoop(v6NetSniffer, cts.Token, traceCount, "v6net", false,
-        lan.Addr, lan.Mask, lan.IfIdx, wan.IfIdx, table.IsMappedPort, v6: true));
+        lan.Addr, lan.Mask, lan.IfIdx, wan.IfIdx,
+        (proto, port) => table.IsMappedPort(proto, port) || nat66?.IsMappedPort(proto, port) == true, v6: true));
 }
 
 WinDivertHandle divert;
@@ -949,6 +1011,22 @@ catch (Exception ex)
 Console.WriteLine($"[Router] Reply leg: {replyFilter}");
 Console.WriteLine("[Router] Layer.Network, priority -50. Disjoint from the proxy's outbound filter, so the two");
 Console.WriteLine("[Router]   handles at this layer are never asked about the same packet.");
+
+if (nat66 is { } initial66)
+{
+    try
+    {
+        nat66Reply = new WinDivertHandle(Nat66.ReplyFilter(initial66.WanAddress), Layer.Network, -40, Flag.Fragments);
+    }
+    catch (Exception ex)
+    {
+        divert.Shutdown();
+        Console.WriteLine($"[Router] WinDivertOpen failed for the NAT66 reply leg: {ex.Message}");
+        return 1;
+    }
+    Console.WriteLine($"[Router] NAT66 reply leg: {Nat66.ReplyFilter(initial66.WanAddress)}");
+    Console.WriteLine("[Router] Layer.Network, priority -40, above the resolver-answer leg on source port 53.");
+}
 
 // The IPv6 half of the host's own inbound, which the filter above cannot see: `ip` is IPv4, and the bound
 // below is an IPv4 clause. What this leg does is the rewrite and nothing else - no mapping is translated,
@@ -1042,6 +1120,97 @@ unsafe void ReplyLoopV6(WinDivertHandle leg)
     }
 }
 if (v6Reply is { } v6ReplyLeg) _ = Task.Run(() => ReplyLoopV6(v6ReplyLeg), cts.Token);
+
+var nat66ReplyReceived = 0L;
+var nat66ReplyPassthroughFailed = 0L;
+var nat66ReplyRewriteFailed = 0L;
+unsafe void ReplyLoop66(WinDivertHandle initial)
+{
+    var packetBuf = Marshal.AllocHGlobal(MTU_MAX);
+    var addrBuf = Marshal.AllocHGlobal(ADDR_SIZE);
+    var leg = initial;
+    var budget = 20;
+    var recvFailures = 0;
+    try
+    {
+        while (!cts.IsCancellationRequested)
+        {
+            var current = Volatile.Read(ref nat66Reply);
+            if (current is not null && !ReferenceEquals(current, leg))
+            {
+                leg.Dispose();
+                leg = current;
+                Console.WriteLine($"[Router] NAT66 reply leg re-opened: {Nat66.ReplyFilter(nat66!.WanAddress)}");
+            }
+            while (retired66.TryDequeue(out var retired)) retired.Dispose();
+            int recvLen;
+            if (!leg.Recv((void*)packetBuf, MTU_MAX, &recvLen, (Address*)addrBuf))
+            {
+                if (cts.IsCancellationRequested) break;
+                if (++recvFailures == RecvFailureLimit)
+                {
+                    Console.WriteLine($"[Router] NAT66 reply leg Recv failed {recvFailures} times in a row, " +
+                                      $"error {Marshal.GetLastWin32Error()}; stopping the run");
+                    Abort();
+                    break;
+                }
+                continue;
+            }
+            recvFailures = 0;
+            Interlocked.Increment(ref nat66ReplyReceived);
+            var addr = (Address*)addrBuf;
+            var packet = new Span<byte>((void*)packetBuf, recvLen);
+            var neutralised = DnsEch.TryNeutralize(packet);
+            if (neutralised > 0 && budget-- > 0)
+                Console.WriteLine($"[Router] {Host.Describe(packet)}: {neutralised} ech parameter(s) neutralised");
+            var before = budget > 0 ? Host.Describe(packet) : null;
+            var outcome = nat66!.Translate(packet, addr->IfIdx, wan.IfIdx, outbound: false);
+            if (outcome.Action == NatAction.None)
+            {
+                if (neutralised > 0) leg.CalcChecksums((void*)packetBuf, recvLen, addr);
+                if (!leg.Send((void*)packetBuf, recvLen, null, addr))
+                    Interlocked.Increment(ref nat66ReplyPassthroughFailed);
+                continue;
+            }
+            if (outcome.Action == NatAction.Discard)
+            {
+                if (nat66!.OwnsDatagram(packet))
+                {
+                    if (budget-- > 0)
+                        Console.WriteLine($"[Router] NAT66 discarded: {outcome.Reason} {before}");
+                    continue;
+                }
+                if (neutralised > 0) leg.CalcChecksums((void*)packetBuf, recvLen, addr);
+                if (!leg.Send((void*)packetBuf, recvLen, null, addr))
+                    Interlocked.Increment(ref nat66ReplyPassthroughFailed);
+                continue;
+            }
+            leg.CalcChecksums((void*)packetBuf, recvLen, addr);
+            addr->Flags |= AddressFlag.Impostor;
+            var sent = leg.Send((void*)packetBuf, recvLen, null, addr);
+            if (!sent) Interlocked.Increment(ref nat66ReplyRewriteFailed);
+            if (budget-- > 0)
+                Console.WriteLine($"[Router] NAT66 {outcome.Action} {before} => {Host.Describe(packet)} " +
+                                  $"ifIdx={addr->IfIdx} sent={sent}");
+        }
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[Router] NAT66 reply leg failed: {ex.GetType().Name}: {ex.Message}");
+        Abort();
+    }
+    finally
+    {
+        leg.Shutdown(ShutdownMode.Recv);
+        while (retired66.TryDequeue(out var retired)) retired.Dispose();
+        Console.WriteLine($"[Router] NAT66 reply leg: recv={Interlocked.Read(ref nat66ReplyReceived)} " +
+                          $"passthroughfail={Interlocked.Read(ref nat66ReplyPassthroughFailed)} " +
+                          $"rewritefail={Interlocked.Read(ref nat66ReplyRewriteFailed)}");
+        Marshal.FreeHGlobal(packetBuf);
+        Marshal.FreeHGlobal(addrBuf);
+    }
+}
+if (nat66Reply is { } nat66ReplyLeg) _ = Task.Run(() => ReplyLoop66(nat66ReplyLeg), cts.Token);
 
 var replyReceived = 0L;
 var replyPassthroughFailed = 0L;
@@ -1228,7 +1397,9 @@ using (divert)
     _ = Task.Run(async () =>
     {
         var noAddressReported = false;
+        var noV6AddressReported = false;
         var reopenFailedFor = 0u;
+        IPAddress? nat66ReopenFailedFor = null;
         while (!cts.IsCancellationRequested)
         {
             await Task.Delay(TimeSpan.FromSeconds(5), cts.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
@@ -1237,6 +1408,59 @@ using (divert)
             // is only swept when the IPv4 one happens to need it would hold a binding - and the port under it -
             // for longer than the specification lets it.
             nat64?.Sweep();
+            nat66?.Sweep();
+
+            if (nat66 is { } stateful66)
+            {
+                IPAddress? current6 = null;
+                try
+                {
+                    current6 = Host.GlobalUnicast(wan.IfIdx, stateful66.WanAddress);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Router] WAN IPv6 address re-read failed: {ex.GetType().Name}: {ex.Message}");
+                }
+                if (current6 is null)
+                {
+                    if (!noV6AddressReported)
+                        Console.WriteLine($"[Router] WAN ifIdx={wan.IfIdx} has no global unicast IPv6 address; " +
+                                          $"NAT66 keeps {stateful66.WanAddress} until one is back.");
+                    noV6AddressReported = true;
+                }
+                else
+                {
+                    noV6AddressReported = false;
+                    if (!current6.Equals(stateful66.WanAddress) && !current6.Equals(nat66ReopenFailedFor))
+                    {
+                        WinDivertHandle? opened6 = null;
+                        try
+                        {
+                            opened6 = new WinDivertHandle(Nat66.ReplyFilter(current6), Layer.Network, -40, Flag.Fragments);
+                        }
+                        catch (Exception ex)
+                        {
+                            nat66ReopenFailedFor = current6;
+                            Console.WriteLine($"[Router] NAT66 WAN address is now {current6}, but its reply leg could not " +
+                                              $"be re-opened: {ex.GetType().Name}: {ex.Message}");
+                        }
+                        if (opened6 is not null)
+                        {
+                            var previous6 = stateful66.WanAddress;
+                            stateful66.SetWanAddress(current6);
+                            nat66ReopenFailedFor = null;
+                            var old6 = Interlocked.Exchange(ref nat66Reply, opened6);
+                            if (old6 is not null)
+                            {
+                                old6.Shutdown(ShutdownMode.Recv);
+                                retired66.Enqueue(old6);
+                            }
+                            Console.WriteLine($"[Router] NAT66 WAN address {previous6} -> {current6}: the source follows it, " +
+                                              "and the reply leg is re-opened on the new filter");
+                        }
+                    }
+                }
+            }
 
             // The other half of these five seconds. A WAN that renews its lease changes both what a SNAT
             // writes and what the reply leg's filter names, and a source the interface no longer owns is a
@@ -1324,13 +1548,25 @@ using (divert)
             // host's WAN address is local delivery, so the forward handle is never offered one.
             Console.WriteLine($"[Router] reply recv={replyReceived} passthroughfail={replyPassthroughFailed} " +
                               $"rewritefail={replyRewriteFailed}" +
-                              (nat64 is null ? "" : $" nat64fail={replyV6Failed}"));
+                              (nat64 is null ? "" : $" nat64fail={replyV6Failed}") +
+                              (nat66 is null ? "" :
+                                  $" nat66recv={nat66ReplyReceived} nat66passfail={nat66ReplyPassthroughFailed} " +
+                                  $"nat66rewritefail={nat66ReplyRewriteFailed} nat66out={nat66.Snats} " +
+                                  $"nat66in={nat66.Dnats} nat66flows={nat66.FlowCount} nat66frag={nat66.FragmentCount} " +
+                                  $"nat66held={nat66.PortHeld} nat66exh={nat66.Exhausted} nat66drop={nat66.IcmpErrorsDropped}"));
         }
     });
 
     // One thread for the PD client and the advertisements, started where nothing below can return early
     // without reaching the shutdown below.
     Task? v6Task = v6 is { } v6Router ? Task.Run(() => v6Router.Run(cts.Token)) : null;
+    if (v6Task is not null)
+        _ = v6Task.ContinueWith(_ =>
+        {
+            if (cts.IsCancellationRequested) return;
+            Console.WriteLine("[Router] the IPv6 LAN task stopped unexpectedly; stopping forwarding with it.");
+            Abort();
+        }, TaskScheduler.Default);
 
     try
     {
@@ -1361,55 +1597,69 @@ using (divert)
 
                 var addr = (Address*)addrBuf;
                 var packet = new Span<byte>((void*)packetBuf, recvLen);
-                // IPv6 reaches this line only with --nat64, which is what widened the filter above to ask
-                // about it: the stateful PLAT decides per packet, and a v6 datagram aimed at an address
-                // inside the Pref64::/n is a client asking for an IPv4-only server. Everything the table
-                // does not take goes back untouched for Windows' own forwarding, which is the path this run
-                // must leave undisturbed. The version test is also what keeps DnsEch off these bytes: it
-                // reads the IPv4 header's length field, and a v6 traffic class would be read as one.
-                if (nat64 is { } stateful && recvLen >= 40 && packet[0] >> 4 == 6)
+                // IPv6 reaches this line with --nat64 or --nat66, which widen the filter above to ask
+                // about it. NAT64 decides first for its translation prefix; NAT66 then handles the fixed
+                // ULA realm. Everything neither table takes goes back untouched for Windows' own forwarding,
+                // which is the path this run must leave undisturbed. The version test is also what keeps
+                // DnsEch off these bytes: it reads the IPv4 header's length field, and a v6 traffic class
+                // would be read as one.
+                if (recvLen >= 40 && packet[0] >> 4 == 6 && (nat64 is not null || nat66 is not null))
                 {
                     var v6Before = logBudget > 0 ? Host.Describe(packet) : null;
-                    var sixToFour = stateful.Translate(packet, natPath);
-                    if (sixToFour.Action == Nat64Action.Discard)
+                    if (nat64 is { } stateful)
                     {
-                        // Not put back, the same reading of RFC 5508 REQ-4 the IPv4 branch below works from:
-                        // §3.5's filters and §3.4's gates say the packet is dropped, and a drop that prints
-                        // nothing is indistinguishable from a client that never sent it.
-                        if (logBudget-- > 0)
-                            Console.WriteLine($"[Router] NAT64 discarded: {sixToFour.Reason} {Host.Describe(packet)}");
-                        continue;
-                    }
-                    if (sixToFour.Action == Nat64Action.None)
-                    {
-                        // Untouched, so no checksum work and no impostor flag: the stack sees what it would
-                        // have seen without this program. Counted on its own because the flow this loses is a
-                        // dual-stack one, and a shared counter would read as a broken IPv4 passthrough.
-                        if (!divert.Send((void*)packetBuf, recvLen, null, addr))
+                        var sixToFour = stateful.Translate(packet, natPath);
+                        if (sixToFour.Action == Nat64Action.Discard)
                         {
-                            if (++v6PassthroughFailed == 1)
-                                Console.WriteLine($"[Router] NAT64 passthrough reinjection failed, error {Marshal.GetLastWin32Error()}: {Host.Describe(packet)}");
+                            if (logBudget-- > 0)
+                                Console.WriteLine($"[Router] NAT64 discarded: {sixToFour.Reason} {Host.Describe(packet)}");
+                            continue;
                         }
+                        if (sixToFour.Action == Nat64Action.Translate)
+                        {
+                            var out64 = sixToFour.Packet!;
+                            Marshal.Copy(out64, 0, packetBuf, out64.Length);
+                            divert.CalcChecksums((void*)packetBuf, out64.Length, addr);
+                            var v6After = Host.Describe(new Span<byte>((void*)packetBuf, out64.Length));
+                            var v6Sent = divert.Send((void*)packetBuf, out64.Length, null, addr);
+                            if (!v6Sent && ++v6RewriteFailed == 1)
+                                Console.WriteLine($"[Router] NAT64 64 reinjection failed, error {Marshal.GetLastWin32Error()}: " +
+                                    $"{v6Before} => {v6After} ifIdx={addr->IfIdx}");
+                            if (logBudget-- > 0)
+                                Console.WriteLine($"[Router] NAT64 64 {v6Before} => {v6After} ifIdx={addr->IfIdx} sent={v6Sent}");
+                            continue;
+                        }
+                    }
+                    if (nat66 is { } forward66)
+                    {
+                        var neutralised66 = DnsEch.TryNeutralize(packet);
+                        var outcome66 = forward66.Translate(packet, addr->IfIdx, wan.IfIdx,
+                            outbound: (addr->Flags & AddressFlag.Outbound) != 0);
+                        if (outcome66.Action == NatAction.Discard)
+                        {
+                            if (logBudget-- > 0)
+                                Console.WriteLine($"[Router] NAT66 discarded: {outcome66.Reason} {Host.Describe(packet)}");
+                            continue;
+                        }
+                        if (outcome66.Action == NatAction.None)
+                        {
+                            if (neutralised66 > 0) divert.CalcChecksums((void*)packetBuf, recvLen, addr);
+                            if (!divert.Send((void*)packetBuf, recvLen, null, addr) && ++v6PassthroughFailed == 1)
+                                Console.WriteLine($"[Router] NAT66 passthrough reinjection failed, error {Marshal.GetLastWin32Error()}: {Host.Describe(packet)}");
+                            continue;
+                        }
+                        divert.CalcChecksums((void*)packetBuf, recvLen, addr);
+                        addr->Flags |= AddressFlag.Impostor;
+                        var sent66 = divert.Send((void*)packetBuf, recvLen, null, addr);
+                        if (!sent66 && ++v6RewriteFailed == 1)
+                            Console.WriteLine($"[Router] NAT66 reinjection failed, error {Marshal.GetLastWin32Error()}: {Host.Describe(packet)}");
+                        if (logBudget-- > 0)
+                            Console.WriteLine($"[Router] NAT66 {outcome66.Action} {v6Before} => {Host.Describe(packet)} " +
+                                              $"ifIdx={addr->IfIdx} sent={sent66}");
                         continue;
                     }
-                    // Usually twenty octets shorter than what arrived: the 40-octet fixed header and any
-                    // extension headers the SIIT walk stepped over become a 20-octet IPv4 one. Not always - a
-                    // hairpin (§3.8, a client addressing another client's mapped port through the prefix) is
-                    // translated twice inside one call and comes back IPv6 - so the length written into the
-                    // driver's buffer is the translated one and never recvLen, and the bytes past it are stale.
-                    var out64 = sixToFour.Packet!;
-                    Marshal.Copy(out64, 0, packetBuf, out64.Length);
-                    divert.CalcChecksums((void*)packetBuf, out64.Length, addr);
-                    var v6After = Host.Describe(new Span<byte>((void*)packetBuf, out64.Length));
-                    var v6Sent = divert.Send((void*)packetBuf, out64.Length, null, addr);
-                    if (!v6Sent && ++v6RewriteFailed == 1)
-                        // The packet is named here for the same reason the passthrough branch names it: an
-                        // error code alone cannot say which of the two translation shapes (64 or hairpin)
-                        // the driver refused, and the same line in the log below carries both.
-                        Console.WriteLine($"[Router] NAT64 64 reinjection failed, error {Marshal.GetLastWin32Error()}: " +
-                            $"{v6Before} => {v6After} ifIdx={addr->IfIdx}");
-                    if (logBudget-- > 0)
-                        Console.WriteLine($"[Router] NAT64 64 {v6Before} => {v6After} ifIdx={addr->IfIdx} sent={v6Sent}");
+                    if (!divert.Send((void*)packetBuf, recvLen, null, addr) && ++v6PassthroughFailed == 1)
+                        Console.WriteLine($"[Router] NAT64 passthrough reinjection failed, error {Marshal.GetLastWin32Error()}: {Host.Describe(packet)}");
                     continue;
                 }
                 // A client's own resolver answer, or one that bypasses this host's resolver, is transport
@@ -1483,6 +1733,9 @@ using (divert)
         divert.Shutdown();
         reply.Shutdown(ShutdownMode.Recv);
         reply.Dispose();
+        nat66Reply?.Shutdown(ShutdownMode.Recv);
+        nat66Reply?.Dispose();
+        while (retired66.TryDequeue(out var retired)) retired.Dispose();
         Marshal.FreeHGlobal(packetBuf);
         Marshal.FreeHGlobal(addrBuf);
         Marshal.FreeHGlobal(lenBuf);
@@ -1495,8 +1748,8 @@ using (divert)
         dnsTcp?.Stop();
         upstreamSocket?.Dispose();
         // Printed here rather than passing the Wait's verdict silently: a v6 leg that did not stop in
-        // 10 s is one whose synchronous PowerShell shutdown may leave the LAN's delegated address behind,
-        // and the run's own "stopped" line would otherwise claim it took everything back.
+        // 10 s is one whose synchronous PowerShell shutdown may leave the LAN address behind, and the
+        // run's own "stopped" line would otherwise claim it took everything back.
         if (v6Task is { } leg && !leg.Wait(TimeSpan.FromSeconds(10)))
             Console.WriteLine("[Router] the IPv6 leg did not stop within 10 s; its address removal may still be running");
     }
@@ -1506,6 +1759,13 @@ ReleaseLanRules(quiet: false);
 
 Console.WriteLine($"[Router] Stopped. snat={table.Snats} dnat={table.Dnats}");
 return 0;
+
+static IPAddress FromV6Key(UInt128 key)
+{
+    Span<byte> bytes = stackalloc byte[16];
+    BinaryPrimitives.WriteUInt128BigEndian(bytes, key);
+    return new IPAddress(bytes.ToArray());
+}
 
 // Each name is only this program's to take back if this run put it in, which is what the two flags record:
 // a rule the operator made by hand is left alone. The exchange makes it one release per process, because the

@@ -3,13 +3,13 @@ using System.Net;
 
 namespace Router;
 
-// RFC 8415 §7.3 lists the message types and their numbers.
+// RFC 9915 §7.3 lists the message types and their numbers.
 public enum Dhcp6Kind : byte
 {
     Solicit = 1, Advertise = 2, Request = 3, Confirm = 4, Renew = 5, Rebind = 6, Reply = 7, Release = 8, Decline = 9,
 }
 
-// RFC 8415 §7.1 names the link-scoped address a client uses to reach a server; the scope id that makes it
+// RFC 9915 §7.1 names the link-scoped address a client uses to reach a server; the scope id that makes it
 // sendable belongs to the socket, not to this constant.
 public static class Dhcp6
 {
@@ -109,10 +109,11 @@ public static class Dhcp6
                     why = $"IA Prefix is {length} octets; its fixed part is 25";
                     return false;
                 }
-                prefix = new Iaprefix(
-                    new Dhcp6Prefix(body[8], body.Slice(9, 16).ToArray()),
-                    BinaryPrimitives.ReadUInt32BigEndian(body),
-                    BinaryPrimitives.ReadUInt32BigEndian(body[4..]));
+                var preferred = BinaryPrimitives.ReadUInt32BigEndian(body);
+                var valid = BinaryPrimitives.ReadUInt32BigEndian(body[4..]);
+                // RFC 9915 §21.22 discards an invalid prefix without discarding the rest of the IA_PD.
+                if (valid > 0 && preferred <= valid && prefix is null)
+                    prefix = new Iaprefix(new Dhcp6Prefix(body[8], body.Slice(9, 16).ToArray()), preferred, valid);
             }
             else if (code == OptStatusCode)
             {
@@ -267,13 +268,7 @@ public sealed class Dhcp6Message
     }
 }
 
-// What the caller has to do after a step of the exchange: the socket shell sends what a PdTransmit carries
-// to All_DHCP_Relay_Agents_and_Servers, and the address side installs or removes the LAN prefix on what the
-// other two carry. There is no unicast variant: RFC 8415 §14 makes that address the destination of a client's
-// messages, and names a server by its Server Identifier option inside the message rather than by where the
-// datagram is sent. §21.12's Server Unicast option is the one thing that licenses unicast, and this client
-// neither asks for it nor handles it - measured 2026-10-31, this upstream answers a unicast Request with
-// status 5, UseMulticast (§21.13), and never offers the option.
+// RFC 9915 §14 sends client messages to All_DHCP_Relay_Agents_and_Servers and identifies the server in the message; §1.1 obsoletes Server Unicast.
 public abstract record PdStep;
 public sealed record PdTransmit(byte[] Datagram, string Note) : PdStep;
 public sealed record PdDelegated(Dhcp6Prefix Prefix, TimeSpan Preferred, TimeSpan Valid, string Server,
@@ -514,13 +509,12 @@ public sealed class PdClient
             Lose(steps, $"{prefix} is longer than /64, so no LAN client can form an address from it", now);
             return steps;
         }
-
         // §21.21: "If a client receives an IA_PD with T1 greater than T2 and both T1 and T2 are greater
         // than 0, the client discards the IA_PD option and processes the remainder of the message as
         // though the server had not included the IA_PD option."
         if (t1 > t2 && t1 > 0 && t2 > 0)
         {
-            Lose(steps, $"the IA_PD sets T1 ({t1}s) later than T2 ({t2}s), so it is discarded (RFC 8415 §21.21)", now);
+            Lose(steps, $"the IA_PD sets T1 ({t1}s) later than T2 ({t2}s), so it is discarded (RFC 9915 §21.21)", now);
             return steps;
         }
 

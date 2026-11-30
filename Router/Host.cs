@@ -75,6 +75,52 @@ public static class Host
         return found;
     }
 
+    // An adapter whose IPv6 stack is not configured answers the properties probe with Windows' 10043, and
+    // that adapter is simply not the interface asked for: the read has to move on and let the caller's own
+    // refusal say which interface lacks an address.
+    public static IPAddress? GlobalUnicast(int ifIdx, IPAddress? preferred = null)
+    {
+        var addresses = new List<IPAddress>();
+        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+        {
+            if (nic.OperationalStatus != OperationalStatus.Up) continue;
+            IPInterfaceProperties properties;
+            try
+            {
+                properties = nic.GetIPProperties();
+                if (properties.GetIPv6Properties()?.Index != ifIdx) continue;
+            }
+            catch (NetworkInformationException)
+            {
+                continue;
+            }
+            foreach (var unicast in properties.UnicastAddresses)
+                if (unicast.Address.AddressFamily == AddressFamily.InterNetworkV6) addresses.Add(unicast.Address);
+        }
+        return SelectGlobalUnicast(addresses, preferred);
+    }
+
+    // A NAT66 source has to be reachable without a zone, not be a local or reserved address, and not be the
+    // unicast form of an IPv4 address; an interface holding more than one candidate gives the lowest value.
+    public static IPAddress? SelectGlobalUnicast(IEnumerable<IPAddress> addresses, IPAddress? preferred = null)
+    {
+        IPAddress? selected = null;
+        foreach (var address in addresses)
+        {
+            if (address.AddressFamily != AddressFamily.InterNetworkV6 || address.ScopeId != 0 ||
+                address.Equals(IPAddress.IPv6Any) || address.Equals(IPAddress.IPv6Loopback) ||
+                address.IsIPv6LinkLocal || address.IsIPv6Multicast || address.IsIPv6Teredo ||
+                address.IsIPv4MappedToIPv6)
+                continue;
+            var bytes = address.GetAddressBytes();
+            if ((bytes[0] & 0xFE) == 0xFC) continue;
+            if (preferred is not null && address.Equals(preferred)) return preferred;
+            if (selected is null || bytes.AsSpan().SequenceCompareTo(selected.GetAddressBytes()) < 0)
+                selected = address;
+        }
+        return selected;
+    }
+
     // GetBestInterfaceEx is asked for the route to one of this host's own addresses, which is the
     // interface that owns it. SockAddr.V4Addr is sin_addr.s_addr, the octets in wire order read
     // little-endian, so the readable form this program keeps has to be byte-swapped for the call.
@@ -133,7 +179,7 @@ public static class Host
     }
 
     // RFC 4861 §4.2 requires a Router Advertisement's source to be "the link-local address assigned to the
-    // interface from which this message is sent", and RFC 8415 §7.2 binds the client's socket to the
+    // interface from which this message is sent", and RFC 9915 §7.2 binds the client's socket to the
     // link-local of the interface its server is reached on. The kernel's own table answers this rather than
     // the adapter, together with the state it gives the address: an interface can hold an old link-local
     // beside the live one - the address is derived from the hardware address, so it changes when that does -
@@ -197,20 +243,32 @@ public static class Host
         return uint.TryParse(output?.Trim(), out var mtu) && mtu > 0 ? mtu : null;
     }
 
-    // The LAN's own address inside the delegated prefix. The prefix length is the point: it installs the
-    // on-link route for the whole /64, which is what makes a client's address reachable through this
-    // interface at all. A run that crashed leaves the same address behind, and that is the state this run
-    // wants, so an add that finds it there is reported and counted as done.
-    public static bool AddIpv6Address(IPAddress address, int prefixLength, int ifIdx)
+    // The prefix length installs the on-link route that makes the rest of the LAN reachable. An address
+    // left by another run is reusable only when it already carries that exact prefix, and ownership stays
+    // with its creator so this run cannot remove it at shutdown.
+    public static bool AddIpv6Address(IPAddress address, int prefixLength, int ifIdx, out bool created)
     {
         var (code, output) = RunPowerShellExit(
             $"New-NetIPAddress -InterfaceIndex {ifIdx} -IPAddress {address} -PrefixLength {prefixLength} " +
             "-AddressFamily IPv6 -ErrorAction Stop | Out-Null", withStdErr: true);
-        if (code == 0) return true;
+        if (code == 0)
+        {
+            created = true;
+            return true;
+        }
+        created = false;
         if (output?.Contains("already exists", StringComparison.OrdinalIgnoreCase) == true)
         {
-            Console.WriteLine($"[Router] {address}/{prefixLength} is already on ifIdx {ifIdx}; left in place");
-            return true;
+            var (queryCode, existing) = RunPowerShellExit(
+                $"(Get-NetIPAddress -InterfaceIndex {ifIdx} -AddressFamily IPv6 -IPAddress {address} " +
+                "-ErrorAction Stop).PrefixLength", withStdErr: true);
+            if (queryCode == 0 && int.TryParse(existing?.Trim(), out var found) && found == prefixLength)
+            {
+                Console.WriteLine($"[Router] {address}/{prefixLength} is already on ifIdx {ifIdx}; left in place");
+                return true;
+            }
+            Console.WriteLine($"[Router] {address} is already on ifIdx {ifIdx}, but not as /{prefixLength}; refusing it");
+            return false;
         }
         Console.WriteLine($"[Router] New-NetIPAddress {address}/{prefixLength} on ifIdx {ifIdx} failed: " +
                           $"{output?.Trim()}");
@@ -449,14 +507,26 @@ public static class Host
     private static bool WorthPrinting(ReadOnlySpan<byte> packet, int ifIdx, int lanIfIdx, int wanIfIdx,
         bool forward, uint network, uint lanMask, Func<byte, ushort, bool> isMappedPort, bool v6)
     {
-        // An IPv6 packet has neither a subnet to test nor a mapping table to consult - the delegated prefix
-        // is not NATed, so the interface is the only thing that singles a client's packet out of this
-        // host's own v6 traffic. At the network layer that is the LAN alone: the WAN index is where the
-        // host's own delegated-prefix traffic arrives, and printing it spends the budget the same way the
-        // host's own v4 traffic did.
+        // At the network layer the LAN alone is the plain v6 path. A NAT66 reply is addressed to the WAN
+        // GUA instead, so its mapped destination port or ICMPv6 Identifier is what singles it out.
         if (v6)
-            return packet.Length >= 40
-                   && (forward ? ifIdx == lanIfIdx || ifIdx == wanIfIdx : ifIdx == lanIfIdx);
+        {
+            if (packet.Length < 40) return false;
+            if (forward) return ifIdx == lanIfIdx || ifIdx == wanIfIdx;
+            if (ifIdx == lanIfIdx) return true;
+            if (ifIdx != wanIfIdx || !TlsMitm.Ipv6Chain.TryFind(packet, out var chain)) return false;
+            if (chain.Protocol is 6 or 17)
+                return isMappedPort(chain.Protocol, BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(chain.Transport + 2, 2)));
+            if (chain.Protocol != 58 || packet.Length <= chain.Transport) return false;
+            var type = packet[chain.Transport];
+            if (type == 129 && packet.Length >= chain.Transport + 8)
+                return isMappedPort(58, BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(chain.Transport + 4, 2)));
+            if (type is >= 1 and <= 4 && packet.Length >= chain.Transport + 48 &&
+                TlsMitm.Ipv6Chain.TryFind(packet.Slice(chain.Transport + 8), out var quoted) &&
+                quoted.Protocol is 6 or 17)
+                return isMappedPort(quoted.Protocol, BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(chain.Transport + 8 + quoted.Transport + 2, 2)));
+            return false;
+        }
         if (forward && (ifIdx == lanIfIdx || ifIdx == wanIfIdx)) return true;
         if (packet.Length < 20 || (packet[0] >> 4) != 4) return false;
         var src = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(12, 4));
@@ -491,7 +561,7 @@ public static class Host
     // each with its own budget. `forward` is the handle the main loop is written against, so it is the one
     // that can be asked whether it would take a packet; the network-layer run only reports what arrives,
     // because a verdict about the main handle would be a verdict about a layer that packet never reached.
-    // `v6` selects the IPv6 legs, which have no main handle to be a verdict about (see the take= note below).
+    // `v6` selects the IPv6 legs, which report the sniff handles' view without a take= verdict.
     public static unsafe void TraceLoop(WinDivertHandle sniffer, CancellationToken ct, int budget, string tag,
         bool forward, uint lanAddr, uint lanMask, int lanIfIdx, int wanIfIdx,
         Func<byte, ushort, bool> isMappedPort, bool v6 = false)
@@ -533,9 +603,8 @@ public static class Host
                 // The main handle's own two conditions, evaluated here on the packet the sniff handle saw.
                 // Without this, a run that shows transit packets and no rewrite reads as a broken decision
                 // tree when it is the filter declining the packet, and the two look identical from the
-                // counters. It is only meaningful on a leg the main handle shares, and Router's main filter
-                // is `ip` - IPv4 - so a v6 line has no verdict to report: printing one would claim a capture
-                // that the filter cannot make.
+                // counters. The verdict is only printed on the IPv4 forward leg; IPv6 trace lines report
+                // what the sniff handles saw without claiming a take decision from the main handle.
                 var verdict = "";
                 if (forward && !v6)
                 {

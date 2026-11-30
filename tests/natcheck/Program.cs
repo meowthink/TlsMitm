@@ -787,6 +787,33 @@ Expect(fullOutcome.Action == NatAction.Discard && fullOutcome.Reason == "NAT por
 Expect(fullTable.Exhausted == 1 && fullTable.FlowCount == 0,
     $"the refusal is counted and names no flow, got exh={fullTable.Exhausted} flows={fullTable.FlowCount}");
 
+// A host port-table read can fail before it produces any snapshot. That is an allocation refusal, not an
+// exception for the forward layer's catch to turn into a dropped run; exercise the wrapper that translates
+// a reader failure into InvalidOperationException as well as the table's handling of it.
+var unavailablePorts = new LocalPorts(_ => throw new InvalidOperationException("host port table unavailable"),
+    now: () => clock.Now);
+var unavailableTable = new NatTable(wan, lanAddr, lanMask, () => clock.Now,
+    localPorts: unavailablePorts.Held);
+var unavailableFlow = Frame(17, client, server, Udp(5200, 53));
+var unavailableThrew = false;
+NatOutcome unavailableOutcome;
+try
+{
+    unavailableOutcome = unavailableTable.Translate(unavailableFlow.AsSpan(), WanIfIdx, WanIfIdx);
+}
+catch (InvalidOperationException)
+{
+    unavailableThrew = true;
+    unavailableOutcome = default;
+}
+Expect(!unavailableThrew && unavailableOutcome.Action == NatAction.Discard,
+    "an unavailable host port table refuses forwarding with a discard instead of throwing from the packet path");
+Expect(unavailableOutcome.Reason == "NAT allocation refused: this host's port table is unavailable" &&
+       unavailableTable.FlowCount == 0,
+    "and the refusal names the missing table rather than borrowing the full-pool wording");
+Expect(unavailableTable.MappedPorts(17).Count == 0 && Src(unavailableFlow) == client && Sport(unavailableFlow) == 5200,
+    "no mapped port is claimed and the refused packet keeps the client's original tuple");
+
 // --- The sweep and the packet path share one gate -------------------------------------------------
 // A mapping a packet just renewed is judged from that renewal. Pinned here rather than raced: from
 // outside the table a sweep may legitimately drop an expired mapping and a packet arriving afterwards

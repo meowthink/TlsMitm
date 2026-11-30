@@ -11,6 +11,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="v6check" />
+    <InternalsVisibleTo Include="nat66check" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Linked rather than copied: one P/Invoke surface for both programs. The class keeps its
          TlsMitm namespace and its resource names, so the driver auto-loader inside it finds the
          binaries embedded below without a conditional. InboundFirewall travels the same way: it is the

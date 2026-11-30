@@ -391,6 +391,26 @@ var udpRequest = V6(17, ClientA, E6(Server), UdpSeg(ClientA, E6(Server), true, 4
     Expect(exhausted.BindingCount == 0 && exhausted.Exhausted == 1,
         "and a binding that got no port is not put in the table for the next packet to answer from");
 
+    // Reading the host's held ports can fail before there is a snapshot. The allocator must treat that as
+    // no allocation, not let InvalidOperationException escape the forwarding path or leave a BIB behind.
+    var unavailable = NewNat(localPorts: _ => throw new InvalidOperationException("host port table unavailable"));
+    var unavailableThrew = false;
+    Nat64Outcome unavailableOutcome;
+    try
+    {
+        unavailableOutcome = unavailable.Translate(udpRequest, path);
+    }
+    catch (InvalidOperationException)
+    {
+        unavailableThrew = true;
+        unavailableOutcome = default;
+    }
+    Expect(!unavailableThrew && Discards(unavailableOutcome, "not possible to allocate"),
+        "an unavailable host port table is a no-allocation discard, not an exception from forwarding");
+    Expect(unavailable.BindingCount == 0 && unavailable.SessionCount == 0 &&
+           unavailable.MappedPorts(17).Count == 0 && unavailableOutcome.Packet is null,
+        "and the failed allocation creates neither a BIB nor a session, claims no mapped port, and carries no packet");
+
     var shared = NewNat();
     var overUdp = shared.Translate(udpRequest, path);
     var overTcp = shared.Translate(V6(6, ClientA, E6(Server), TcpSeg(ClientA, E6(Server), true, 4000, 443, 0x02, none)), path);

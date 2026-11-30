@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace Router;
@@ -24,6 +25,7 @@ public sealed class LocalPorts
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromSeconds(5);
 
     private const int AfInet = 2;
+    private const int AfInet6 = 23;
     private const int TcpTableOwnerPidAll = 5;
     private const int UdpTableOwnerPid = 1;
     private const int ErrorInsufficientBuffer = 122;
@@ -34,6 +36,7 @@ public sealed class LocalPorts
     private readonly object _gate = new();
     private DateTime _readAt = DateTime.MinValue;
     private HashSet<ushort> _tcp = new(), _udp = new();
+    private bool _hasSnapshot;
 
     // The reader is a parameter because the refresh window is what keeps a port the host gave back from
     // being marked held for the rest of the run, and that is invisible from the wire.
@@ -54,11 +57,22 @@ public sealed class LocalPorts
         {
             if (_now() - _readAt < _ttl) return proto == Tcp ? _tcp : _udp;
             _readAt = _now();
-            // Both tables are read together so one refresh costs one pair of calls however often the
-            // allocator asks, and a read that fails yields an empty set: excluding nothing leaves the run
-            // exactly as it was before this existed, which beats refusing to forward.
-            _tcp = ToSet(_read(Tcp));
-            _udp = ToSet(_read(Udp));
+            try
+            {
+                var tcp = ToSet(_read(Tcp));
+                var udp = ToSet(_read(Udp));
+                _tcp = tcp;
+                _udp = udp;
+                _hasSnapshot = true;
+            }
+            catch (Exception) when (_hasSnapshot)
+            {
+                return proto == Tcp ? _tcp : _udp;
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("the host port table is unavailable; refusing NAT port allocation", ex);
+            }
             return proto == Tcp ? _tcp : _udp;
         }
     }
@@ -68,42 +82,40 @@ public sealed class LocalPorts
     private static HashSet<ushort> Read(byte proto)
     {
         var udp = proto == Udp;
-        // MIB_UDPROW_OWNER_PID is localAddr, localPort, owningPid; MIB_TCPROW_OWNER_PID adds state and the
-        // remote pair in front of the pid. Both tables put the row count in the DWORD before the first row.
-        // Measured on this host: with these two sizes the UDP set is the same 17 ports `netstat -ano -p UDP`
-        // lists, and any other row size makes them stop lining up after the first few.
-        var rowSize = udp ? 12 : 24;
-        var portOffset = udp ? 4 : 8;
-
         var ports = new HashSet<ushort>();
-        var size = 1 << 16;
-        var buffer = Marshal.AllocHGlobal(size);
-        try
+        foreach (var family in new[] { AfInet, AfInet6 })
         {
-            int rc;
-            while (true)
+            var v6 = family == AfInet6;
+            // MIB_UDPROW_OWNER_PID is localAddr, localPort, owningPid; MIB_TCPROW_OWNER_PID adds state and
+            // the remote pair in front of the pid. IPv6 adds a scope DWORD after each address.
+            var rowSize = udp ? (v6 ? 28 : 12) : (v6 ? 56 : 24);
+            var portOffset = v6 ? 20 : (udp ? 4 : 8);
+            var size = 1 << 16;
+            var buffer = Marshal.AllocHGlobal(size);
+            try
             {
-                rc = udp
-                    ? GetExtendedUdpTable(buffer, ref size, false, AfInet, UdpTableOwnerPid, 0)
-                    : GetExtendedTcpTable(buffer, ref size, false, AfInet, TcpTableOwnerPidAll, 0);
-                if (rc != ErrorInsufficientBuffer) break;
-                Marshal.FreeHGlobal(buffer);
-                buffer = Marshal.AllocHGlobal(size);
-            }
-            if (rc == 0)
-            {
+                int rc;
+                while (true)
+                {
+                    rc = udp
+                        ? GetExtendedUdpTable(buffer, ref size, false, family, UdpTableOwnerPid, 0)
+                        : GetExtendedTcpTable(buffer, ref size, false, family, TcpTableOwnerPidAll, 0);
+                    if (rc != ErrorInsufficientBuffer) break;
+                    Marshal.FreeHGlobal(buffer);
+                    buffer = Marshal.AllocHGlobal(size);
+                }
+                if (rc != 0) throw new Win32Exception(rc);
                 var rows = Marshal.ReadInt32(buffer);
                 for (var i = 0; i < rows; i++)
                 {
-                    // The port DWORD carries the value in network byte order in its low two octets.
                     var raw = (uint)Marshal.ReadInt32(buffer, 4 + i * rowSize + portOffset);
                     ports.Add((ushort)(((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF)));
                 }
             }
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
         return ports;
     }

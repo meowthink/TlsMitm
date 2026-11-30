@@ -2,9 +2,9 @@ using System.Buffers.Binary;
 using System.Net;
 using Router;
 
-// Offline judgement for the router's IPv6 side: the DHCPv6 prefix-delegation client and the Router
-// Advertisement that hands the delegated prefix to the LAN. No socket, no admin, no driver, and no clock
-// of its own. Every datagram fed in here is laid out octet by octet in this file, never through the
+// Offline judgement for the router's IPv6 side: the DHCPv6 prefix-delegation client, the fixed ULA and
+// the Router Advertisements that hand either prefix to the LAN. No socket, no admin, no driver, and no
+// clock of its own. Every datagram fed in here is laid out octet by octet in this file, never through the
 // product's builder, so an encoder and a parser that share a mistake cannot agree with each other.
 
 var failures = new List<string>();
@@ -156,13 +156,13 @@ PdClient Bind(DateTime at, uint t1, uint t2, uint preferred, uint valid, string 
 
 // --- the identity this client presents ------------------------------------------------------------
 Expect(duid.SequenceEqual(new byte[] { 0x00, 0x03, 0x00, 0x01, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 }),
-    "the client identifier is DUID-LL: type 3, hardware type 1, then the MAC (RFC 8415 §11.4)");
+    "the client identifier is DUID-LL: type 3, hardware type 1, then the MAC (RFC 9915 §11.4)");
 
 // --- what a Solicit carries ------------------------------------------------------------------------
 var sol = NewClient();
 Expect(sol.Start(t0).Count == 0, "Start arms the first Solicit and sends nothing");
 Expect(sol.State == PdState.Soliciting, "and the client is Soliciting");
-Expect(sol.Poll(t0).Count == 0, "the first Solicit waits out a delay below SOL_MAX_DELAY (RFC 8415 §18.2.1)");
+Expect(sol.Poll(t0).Count == 0, "the first Solicit waits out a delay below SOL_MAX_DELAY (RFC 9915 §18.2.1)");
 var solicitSend = TransmitOf(sol.Poll(t0 + half), "the first Solicit");
 var solicit = new Parsed(solicitSend.Datagram);
 Expect(solicit.Kind == 1, $"the message type is Solicit, got {solicit.Kind}");
@@ -170,13 +170,13 @@ Expect(solicit.Xid is > 0 and <= 0xFFFFFF, $"the transaction ID is three octets,
 Expect(solicit.Find(1)?.SequenceEqual(duid) == true, "it carries this client's DUID");
 Expect(solicit.Find(2) is null, "a Solicit names no server");
 Expect(solicit.Find(8) is { Length: 2 } elapsed0 && elapsed0[0] == 0 && elapsed0[1] == 0,
-    "Elapsed Time is zero on the first transmission (RFC 8415 §21.9)");
+    "Elapsed Time is zero on the first transmission (RFC 9915 §21.9)");
 Expect(solicit.Find(25) is not null, "the Solicit carries an IA_PD");
 if (solicit.Find(25) is { } iaPd)
 {
     var (iaid, iaT1, iaT2, inner) = IaPdOf(iaPd);
     Expect(iaid == Iaid, $"the IA_PD is the client's own IAID, got {iaid:x8}");
-    Expect(iaT1 == 0 && iaT2 == 0, "a client's IA_PD sets T1 and T2 to 0 (RFC 8415 §21.21)");
+    Expect(iaT1 == 0 && iaT2 == 0, "a client's IA_PD sets T1 and T2 to 0 (RFC 9915 §21.21)");
     var hint = inner.FirstOrDefault(option => option.Code == 26);
     Expect(hint.Data is { Length: 25 }, "the IA_PD carries an IA Prefix hint");
     if (hint.Data is { Length: 25 } hintData)
@@ -184,20 +184,20 @@ if (solicit.Find(25) is { } iaPd)
         var (_, _, hintLength, hintAddress) = PrefixOf(hintData);
         Expect(hintLength == 60, $"the hint asks for a /60, got /{hintLength}");
         Expect(hintAddress.All(value => value == 0),
-            "the hint's prefix is zero, which is only legal as a length hint (RFC 8415 §18.2.4)");
+            "the hint's prefix is zero, which is only legal as a length hint (RFC 9915 §18.2.4)");
     }
 }
 Expect(solicit.Find(6) is { } oro && HasCode(oro, 82) && HasCode(oro, 23),
-    "the ORO asks for SOL_MAX_RT and the DNS servers (RFC 8415 §21.24)");
+    "the ORO asks for SOL_MAX_RT and the DNS servers (RFC 9915 §21.24)");
 
 var retransmitted = new Parsed(TransmitOf(sol.Poll(t0 + half + TimeSpan.FromSeconds(1)), "the second Solicit").Datagram);
 Expect(retransmitted.Kind == 1 && retransmitted.Xid == solicit.Xid,
-    "a retransmission repeats the transaction ID (RFC 8415 §16.1)");
+    "a retransmission repeats the transaction ID (RFC 9915 §16.1)");
 Expect(retransmitted.Find(8) is { Length: 2 } elapsed1 && BinaryPrimitives.ReadUInt16BigEndian(elapsed1) == 100,
-    "Elapsed Time counts hundredths of a second since the first transmission (RFC 8415 §21.9)");
+    "Elapsed Time counts hundredths of a second since the first transmission (RFC 9915 §21.9)");
 
 Expect(sol.Receive(new byte[] { 99, 0, 0, 1 }, serverA, t0 + half).Count == 0,
-    "a message type the client does not know is discarded (RFC 8415 §16)");
+    "a message type the client does not know is discarded (RFC 9915 §16)");
 Expect(sol.Receive(new byte[] { 1, 0 }, serverA, t0 + half).Count == 0,
     "a datagram too short for the four-octet header is discarded");
 Expect(sol.Receive(new byte[] { 1, 0, 0, 1, 0, 1, 0, 9 }, serverA, t0 + half).Count == 0,
@@ -212,11 +212,11 @@ var solicitXid = XidOf(firstSolicit.Datagram);
 
 var noServerId = Message(2, solicitXid, Option(1, duid), Option(25, IaPdBody(Iaid, 0, 0)));
 Expect(exchange.Receive(noServerId, serverA, t0 + half).Count == 0,
-    "an Advertise without a Server Identifier is discarded (RFC 8415 §16.3)");
+    "an Advertise without a Server Identifier is discarded (RFC 9915 §16.3)");
 var foreignClient = Message(2, solicitXid, Option(1, otherServerDuid), Option(2, serverDuid),
     Option(25, IaPdBody(Iaid, 0, 0)));
 Expect(exchange.Receive(foreignClient, serverA, t0 + half).Count == 0,
-    "an Advertise naming another DUID is discarded (RFC 8415 §16.3)");
+    "an Advertise naming another DUID is discarded (RFC 9915 §16.3)");
 Expect(exchange.State == PdState.Soliciting, "and the client is still Soliciting");
 
 var advertised = Message(2, solicitXid, Option(1, duid), Option(2, serverDuid),
@@ -225,13 +225,13 @@ var requestSend = TransmitOf(exchange.Receive(advertised, serverA, t0 + half), "
 var request = new Parsed(requestSend.Datagram);
 Expect(request.Kind == 3, $"the message type is Request, got {request.Kind}");
 Expect(request.Find(2)?.SequenceEqual(serverDuid) == true,
-    "the Request names that server in a Server Identifier option (RFC 8415 §18.2.2)");
-Expect(request.Xid != solicitXid, "the Request opens a transaction of its own (RFC 8415 §18.2.2)");
+    "the Request names that server in a Server Identifier option (RFC 9915 §18.2.2)");
+Expect(request.Xid != solicitXid, "the Request opens a transaction of its own (RFC 9915 §18.2.2)");
 var requestIa = IaPdOf(request.Find(25)!);
 Expect(requestIa.Iaid == Iaid, "and asks for the same IA_PD");
 var echoed = PrefixOf(requestIa.Inner.First(option => option.Code == 26).Data);
 Expect(echoed.Length == 61 && echoed.Address.SequenceEqual(AddressOf(F18)),
-    "the Request repeats the offered prefix (RFC 8415 §18.2.2)");
+    "the Request repeats the offered prefix (RFC 9915 §18.2.2)");
 Expect(exchange.State == PdState.Requesting, "the client is now Requesting");
 
 // --- Reply validation and the delegation it installs ------------------------------------------------
@@ -239,11 +239,11 @@ var requestXid = XidOf(requestSend.Datagram);
 var strayReply = Message(7, requestXid ^ 1, Option(1, duid), Option(2, serverDuid),
     Option(25, IaPdBody(Iaid, 21600, 34560, Option(26, IaPrefixBody(43200, 86400, 61, F18)))));
 Expect(exchange.Receive(strayReply, serverA, t0 + half).Count == 0,
-    "a Reply for another transaction is discarded (RFC 8415 §16.10)");
+    "a Reply for another transaction is discarded (RFC 9915 §16.10)");
 var unnamedReply = Message(7, requestXid, Option(1, duid),
     Option(25, IaPdBody(Iaid, 21600, 34560, Option(26, IaPrefixBody(43200, 86400, 61, F18)))));
 Expect(exchange.Receive(unnamedReply, serverA, t0 + half).Count == 0,
-    "a Reply without a Server Identifier is discarded (RFC 8415 §16.10)");
+    "a Reply without a Server Identifier is discarded (RFC 9915 §16.10)");
 Expect(exchange.Prefix is null, "so nothing has been installed yet");
 
 var replyAt = t0 + half;
@@ -297,24 +297,24 @@ Expect(exchange.Poll(t1At - TimeSpan.FromSeconds(1)).Count == 0, "nothing is sen
 var renewSend = TransmitOf(exchange.Poll(t1At), "Renew at T1");
 var renew = new Parsed(renewSend.Datagram);
 Expect(renew.Kind == 5, $"the message type at T1 is Renew, got {renew.Kind}");
-Expect(renew.Find(2)?.SequenceEqual(serverDuid) == true, "and names it (RFC 8415 §18.2.4)");
+Expect(renew.Find(2)?.SequenceEqual(serverDuid) == true, "and names it (RFC 9915 §18.2.4)");
 Expect(renew.Xid != requestXid, "the Renew opens its own transaction");
 var renewed = PrefixOf(IaPdOf(renew.Find(25)!).Inner.First(option => option.Code == 26).Data);
 Expect(renewed.Length == 61 && renewed.Address.SequenceEqual(AddressOf(F18)),
-    "the Renew names the prefix it wants extended (RFC 8415 §18.2.4)");
+    "the Renew names the prefix it wants extended (RFC 9915 §18.2.4)");
 Expect(exchange.State == PdState.Renewing, "the client is Renewing");
 
 var renewAgain = new Parsed(TransmitOf(exchange.Poll(t1At + TimeSpan.FromSeconds(10)), "the Renew retransmission").Datagram);
 Expect(renewAgain.Kind == 5 && renewAgain.Xid == renew.Xid, "a Renew retransmits its transaction ID");
 Expect(renewAgain.Find(8) is { Length: 2 } elapsed2 && BinaryPrimitives.ReadUInt16BigEndian(elapsed2) == 1000,
-    "its Elapsed Time reaches 10.00 s (RFC 8415 §21.9)");
+    "its Elapsed Time reaches 10.00 s (RFC 9915 §21.9)");
 
 // --- Rebind at T2, and a Reply from a server the client never named ---------------------------------
 var t2At = replyAt + TimeSpan.FromSeconds(34560);
 var rebindSend = TransmitOf(exchange.Poll(t2At), "Rebind at T2");
 var rebind = new Parsed(rebindSend.Datagram);
 Expect(rebind.Kind == 6, $"the message type at T2 is Rebind, got {rebind.Kind}");
-Expect(rebind.Find(2) is null, "a Rebind carries no Server Identifier (RFC 8415 §18.2.5)");
+Expect(rebind.Find(2) is null, "a Rebind carries no Server Identifier (RFC 9915 §18.2.5)");
 Expect(rebind.Xid != renew.Xid, "the Rebind opens its own transaction");
 Expect(exchange.State == PdState.Rebinding, "the client is Rebinding");
 
@@ -322,8 +322,8 @@ var rebindReply = Message(7, rebind.Xid, Option(1, duid), Option(2, otherServerD
     Option(25, IaPdBody(Iaid, 21600, 34560, Option(26, IaPrefixBody(43200, 86400, 61, F18)))));
 var rebindSteps = exchange.Receive(rebindReply, serverB, t2At);
 Expect(rebindSteps.OfType<PdDelegated>().Count() == 1 && exchange.State == PdState.Bound,
-    "the Rebind's Reply is accepted from a server and DUID the client never named (RFC 8415 §16.10)");
-// "the server with which the client most recently communicated" (RFC 8415 §18.2.4) is the one that
+    "the Rebind's Reply is accepted from a server and DUID the client never named (RFC 9915 §16.10)");
+// "the server with which the client most recently communicated" (RFC 9915 §18.2.4) is the one that
 // answered the Rebind, not the one whose Advertise started the exchange.
 var afterRebind = new Parsed(TransmitOf(exchange.Poll(t2At + TimeSpan.FromSeconds(21600)),
     "the Renew after a Rebind").Datagram);
@@ -358,14 +358,14 @@ if (changeSteps.Count == 2 && changeSteps[0] is PdWithdrawn gone && changeSteps[
 // --- Release: the prefix goes first, then the datagram ------------------------------------------------
 var releaseSteps = moving.Release(changeAt);
 Expect(releaseSteps.Count == 2 && releaseSteps[0] is PdWithdrawn && releaseSteps[1] is PdTransmit,
-    "a Release advertises the prefix with zero lifetimes before it sends anything (RFC 8415 §18.2.7)");
+    "a Release advertises the prefix with zero lifetimes before it sends anything (RFC 9915 §18.2.7)");
 var releaseSend = releaseSteps.OfType<PdTransmit>().SingleOrDefault() ?? new PdTransmit(new byte[4], "missing");
 var release = new Parsed(releaseSend.Datagram);
 Expect(release.Kind == 8, $"the message type is Release, got {release.Kind}");
 Expect(release.Find(2)?.SequenceEqual(serverDuid) == true, "and names the server that granted the prefix");
 var released = PrefixOf(IaPdOf(release.Find(25)!).Inner.First(option => option.Code == 26).Data);
 Expect(released.Length == 61 && released.Address.SequenceEqual(AddressOf(F20)),
-    "the released lease is the prefix named in the IA (RFC 8415 §18.2.7)");
+    "the released lease is the prefix named in the IA (RFC 9915 §18.2.7)");
 Expect(moving.State == PdState.Released, "the client is Released");
 Expect(moving.Release(changeAt).Count == 0, "releasing again releases nothing");
 Expect(moving.Receive(movedReply, serverA, changeAt).Count == 0 && moving.State == PdState.Released,
@@ -377,9 +377,9 @@ var defaults = Bind(t0, 0, 0, 3600, 7200, F18);
 Expect(defaults.Poll(t0 + half + TimeSpan.FromSeconds(1799)).Count == 0,
     "with T1 absent, nothing is sent before half the preferred lifetime");
 Expect(defaults.Poll(t0 + half + TimeSpan.FromSeconds(1800)).OfType<PdTransmit>().SingleOrDefault()?.Datagram[0] == 5,
-    "T1 defaults to half the preferred lifetime (RFC 8415 §14.2)");
+    "T1 defaults to half the preferred lifetime (RFC 9915 §14.2)");
 Expect(defaults.Poll(t0 + half + TimeSpan.FromSeconds(2880)).OfType<PdTransmit>().SingleOrDefault()?.Datagram[0] == 6,
-    "T2 defaults to four fifths of the preferred lifetime (RFC 8415 §14.2)");
+    "T2 defaults to four fifths of the preferred lifetime (RFC 9915 §14.2)");
 
 var t2Only = Bind(t0, 0, 500, 3600, 7200, F18);
 Expect(t2Only.Poll(t0 + half + TimeSpan.FromSeconds(499)).Count == 0, "a server-chosen T2 still holds when T1 is absent");
@@ -391,7 +391,42 @@ var invertedReply = Message(7, inverted.RequestXid, Option(1, duid), Option(2, s
     Option(25, IaPdBody(Iaid, 3600, 1800, Option(26, IaPrefixBody(43200, 86400, 61, F18)))));
 var invertedSteps = inverted.Client.Receive(invertedReply, serverA, t0 + half);
 Expect(invertedSteps.Count == 1 && invertedSteps[0] is PdWithdrawn { Prefix: null } && inverted.Client.State == PdState.Failed,
-    "an IA_PD whose T1 is later than its T2 is discarded, so the client is left with nothing (RFC 8415 §21.21)");
+    "an IA_PD whose T1 is later than its T2 is discarded, so the client is left with nothing (RFC 9915 §21.21)");
+
+var impossibleLifetime = Requesting();
+var impossibleLifetimeReply = Message(7, impossibleLifetime.RequestXid, Option(1, duid), Option(2, serverDuid),
+    Option(25, IaPdBody(Iaid, 21600, 34560, Option(26, IaPrefixBody(86400, 43200, 61, F18)))));
+var impossibleLifetimeSteps = impossibleLifetime.Client.Receive(impossibleLifetimeReply, serverA, t0 + half);
+Expect(impossibleLifetimeSteps.Count == 1 && impossibleLifetimeSteps[0] is PdWithdrawn { Prefix: null } &&
+       impossibleLifetime.Client.State == PdState.Failed,
+    "a prefix whose preferred lifetime exceeds its valid lifetime is discarded (RFC 9915 §21.22)");
+var mixedPrefixes = Requesting();
+var mixedPrefixesReply = Message(7, mixedPrefixes.RequestXid, Option(1, duid), Option(2, serverDuid),
+    Option(25, IaPdBody(Iaid, 21600, 34560,
+        Option(26, IaPrefixBody(43200, 86400, 61, F18)),
+        Option(26, IaPrefixBody(86400, 43200, 61, F20)))));
+var mixedPrefixesSteps = mixedPrefixes.Client.Receive(mixedPrefixesReply, serverA, t0 + half);
+Expect(mixedPrefixesSteps.Count == 1 && mixedPrefixesSteps[0] is PdDelegated { Prefix: { } mixedPrefix } &&
+       mixedPrefix.ToString() == $"{F18}/61",
+    "a later invalid prefix does not displace an earlier valid delegation (RFC 9915 §21.22)");
+var zeroValidPrefixes = Requesting();
+var zeroValidPrefixesReply = Message(7, zeroValidPrefixes.RequestXid, Option(1, duid), Option(2, serverDuid),
+    Option(25, IaPdBody(Iaid, 21600, 34560,
+        Option(26, IaPrefixBody(0, 0, 61, F20)),
+        Option(26, IaPrefixBody(43200, 86400, 61, F18)))));
+var zeroValidPrefixesSteps = zeroValidPrefixes.Client.Receive(zeroValidPrefixesReply, serverA, t0 + half);
+Expect(zeroValidPrefixesSteps.Count == 1 && zeroValidPrefixesSteps[0] is PdDelegated { Prefix: { } usablePrefix } &&
+       usablePrefix.ToString() == $"{F18}/61",
+    "a zero-valid-lifetime prefix cannot shadow a later usable prefix (RFC 9915 §21.22)");
+var multiplePrefixes = Requesting();
+var multiplePrefixesReply = Message(7, multiplePrefixes.RequestXid, Option(1, duid), Option(2, serverDuid),
+    Option(25, IaPdBody(Iaid, 21600, 34560,
+        Option(26, IaPrefixBody(43200, 86400, 61, F18)),
+        Option(26, IaPrefixBody(43200, 86400, 61, F20)))));
+var multiplePrefixesSteps = multiplePrefixes.Client.Receive(multiplePrefixesReply, serverA, t0 + half);
+Expect(multiplePrefixesSteps.Count == 1 && multiplePrefixesSteps[0] is PdDelegated { Prefix: { } firstPrefix } &&
+       firstPrefix.ToString() == $"{F18}/61",
+    "the single LAN delegation keeps the first valid prefix in the IA_PD");
 
 // --- refusals --------------------------------------------------------------------------------------
 var refused = Requesting();
@@ -399,7 +434,7 @@ var noPrefixReply = Message(7, refused.RequestXid, Option(1, duid), Option(2, se
     Option(25, IaPdBody(Iaid, 0, 0, Option(13, UInt16(6)))));
 var noPrefixSteps = refused.Client.Receive(noPrefixReply, serverA, t0 + half);
 Expect(noPrefixSteps.Count == 1 && noPrefixSteps[0] is PdWithdrawn { Prefix: null } && refused.Client.State == PdState.Failed,
-    "NoPrefixAvail withdraws the (empty) delegation and fails the exchange (RFC 8415 §21.13)");
+    "NoPrefixAvail withdraws the (empty) delegation and fails the exchange (RFC 9915 §21.13)");
 
 var tooLong = Requesting();
 var longReply = Message(7, tooLong.RequestXid, Option(1, duid), Option(2, serverDuid),
@@ -451,7 +486,7 @@ DateTime RunBackoff(PdClient client, DateTime restart)
 var (capped, cappedRestart) = FailedExchange(true);
 RunBackoff(capped, cappedRestart);
 Expect(capped.Poll(cappedRestart + TimeSpan.FromSeconds(125)).OfType<PdTransmit>().Count() == 1,
-    "SOL_MAX_RT from the Advertise caps that backoff at 60 s (RFC 8415 §21.24)");
+    "SOL_MAX_RT from the Advertise caps that backoff at 60 s (RFC 9915 §21.24)");
 
 var (plain, plainRestart) = FailedExchange(false);
 RunBackoff(plain, plainRestart);
@@ -607,6 +642,86 @@ withdrawnCopy[3] = 0;
 Expect(BinaryPrimitives.ReadUInt16BigEndian(withdrawn.AsSpan(2))
        == IndependentChecksum(withdrawnCopy, lanLinkLocal, allNodes),
     "a revocation carries its own checksum");
+
+// --- the fixed ULA the host owns ----------------------------------------------------------------------
+var fixedLan = Ula64.Parse("fd12:3456:789a:bcde::/64");
+Expect(fixedLan is not null && fixedLan.Prefix.ToString() == "fd12:3456:789a:bcde::",
+    "a locally assigned /64 parses with its host bits clear (RFC 4193 §3.2)");
+Expect(fixedLan?.Address.ToString() == "fd12:3456:789a:bcde::1",
+    "the router owns ::1 inside that prefix, so Windows answers Neighbor Discovery for its own address");
+Expect(fixedLan?.PrefixInformation is { Length: 64 } fixedPrefix &&
+       fixedPrefix.Address.SequenceEqual(AddressOf("fd12:3456:789a:bcde::")),
+    "the Prefix Information option carries the same /64");
+Expect(Ula64.Parse("fc00::/64") is null && Ula64.Parse("fd00::/64") is not null &&
+       Ula64.Parse("fdff:ffff:ffff:ffff::/64") is not null,
+    "only fd00::/8 is currently assigned for local prefixes (RFC 4193 §3.2)");
+foreach (var invalid in new[]
+{
+    "2001:db8:1:f18::/64", "fe80::/64", "fd12:3456:789a:bcde::1/64",
+    "fd12:3456:789a:bcde::/63", "fd12:3456:789a:bcde::/65", "fd12:3456:789a:bcde::",
+    "fd12:3456:789a:bcde::%1/64", "192.0.2.1/64",
+})
+    Expect(Ula64.Parse(invalid) is null, $"'{invalid}' is refused rather than installed or advertised");
+Expect(Ula64.Parse(null) is null, "a missing --lan6 value is not a prefix");
+
+var fixedDelegation = new PdDelegated(new Dhcp6Prefix(61, AddressOf(F18)),
+    TimeSpan.FromHours(12), TimeSpan.FromHours(24), "2001:db8::1", delegatedResolvers, "test Reply");
+Expect(V6Router.PrefixAction(fixedLan, fixedDelegation) == V6Router.PdPrefixAction.Keep &&
+       V6Router.PrefixAction(fixedLan, new PdWithdrawn(fixedDelegation.Prefix, "test expiry")) ==
+       V6Router.PdPrefixAction.Keep,
+    "neither a Reply nor a withdrawal may replace the fixed ULA, reset its RA schedule or move its resolver");
+Expect(V6Router.PrefixAction(null, fixedDelegation) == V6Router.PdPrefixAction.Install &&
+       V6Router.PrefixAction(null, new PdWithdrawn(fixedDelegation.Prefix, "test expiry")) ==
+       V6Router.PdPrefixAction.Withdraw,
+    "without --lan6 the same events still install and withdraw the delegated prefix");
+
+var fixedAdvertisement = fixedLan!.Advertisement(lanMac, 1492,
+    V6Router.RecursiveDns(fixedLan.Address, delegatedResolvers), null);
+Expect(fixedAdvertisement.ValidLifetime == 1800 && fixedAdvertisement.PreferredLifetime == 1800 &&
+       fixedAdvertisement.RouterLifetime == 1800 && fixedAdvertisement.DnsLifetime == 1800,
+    "the ULA, default router and resolver use fixed three-interval lifetimes, not a delegation countdown");
+var fixedWire = Ra6.Build(fixedAdvertisement, lanLinkLocal, allNodes);
+Expect(fixedWire.Length == 88, $"the fixed ULA advertisement is 88 octets, got {fixedWire.Length}");
+Expect(BinaryPrimitives.ReadUInt16BigEndian(fixedWire.AsSpan(6)) == 1800,
+    "the router remains a default router for the fixed lifetime");
+Expect(fixedWire[32] == 3 && fixedWire[33] == 4 && fixedWire[34] == 64 && fixedWire[35] == 0xC0,
+    "the ULA is on-link and autonomous");
+Expect(BinaryPrimitives.ReadUInt32BigEndian(fixedWire.AsSpan(36)) == 1800 &&
+       BinaryPrimitives.ReadUInt32BigEndian(fixedWire.AsSpan(40)) == 1800,
+    "both prefix lifetimes stay at 1800 rather than following DHCPv6-PD");
+Expect(fixedWire.AsSpan(48, 16).SequenceEqual(AddressOf("fd12:3456:789a:bcde::")),
+    "and the prefix octets are the configured ULA");
+Expect(fixedWire[64] == 25 && fixedWire[65] == 3 &&
+       BinaryPrimitives.ReadUInt32BigEndian(fixedWire.AsSpan(68)) == 1800 &&
+       fixedWire.AsSpan(72, 16).SequenceEqual(fixedLan.Address.GetAddressBytes()),
+    "RDNSS names the host-owned ULA ::1 for as long as its listener is bound");
+var fixedLater = Ra6.Build(fixedLan.Advertisement(lanMac, 1492,
+    V6Router.RecursiveDns(fixedLan.Address, delegatedResolvers), null), lanLinkLocal, allNodes);
+Expect(fixedLater.AsSpan().SequenceEqual(fixedWire),
+    "building the same ULA advertisement again leaves every lifetime and octet unchanged");
+var fixedCopy = (byte[])fixedWire.Clone();
+fixedCopy[2] = 0;
+fixedCopy[3] = 0;
+Expect(BinaryPrimitives.ReadUInt16BigEndian(fixedWire.AsSpan(2))
+       == IndependentChecksum(fixedCopy, lanLinkLocal, allNodes),
+    "the fixed advertisement carries its own IPv6 pseudo-header checksum");
+var fixedWithdrawn = Ra6.Withdraw(fixedAdvertisement, lanLinkLocal, allNodes);
+Expect(BinaryPrimitives.ReadUInt16BigEndian(fixedWithdrawn.AsSpan(6)) == 0 &&
+       BinaryPrimitives.ReadUInt32BigEndian(fixedWithdrawn.AsSpan(36)) == 0 &&
+       BinaryPrimitives.ReadUInt32BigEndian(fixedWithdrawn.AsSpan(40)) == 0 &&
+       BinaryPrimitives.ReadUInt32BigEndian(fixedWithdrawn.AsSpan(68)) == 0,
+    "shutdown withdraws the router, ULA and resolver with zero lifetimes");
+Expect(fixedWithdrawn.AsSpan(48, 16).SequenceEqual(AddressOf("fd12:3456:789a:bcde::")),
+    "the withdrawal still names the ULA whose address is about to be removed");
+var fixedNat64 = fixedLan.Advertisement(lanMac, 1492,
+    V6Router.RecursiveDns(fixedLan.Address, delegatedResolvers), Pref64Config.WellKnown);
+var fixedNat64Wire = Ra6.Build(fixedNat64, lanLinkLocal, allNodes);
+Expect(fixedNat64Wire.Length == 104 && fixedNat64Wire[88] == Ra6.OptionPref64 && fixedNat64Wire[89] == 2 &&
+       BinaryPrimitives.ReadUInt16BigEndian(fixedNat64Wire.AsSpan(90)) == (225 << 3),
+    "the fixed ULA and DNS64/NAT64 prefixes coexist in one advertisement");
+var fixedNat64Withdrawn = Ra6.Withdraw(fixedNat64, lanLinkLocal, allNodes);
+Expect(BinaryPrimitives.ReadUInt16BigEndian(fixedNat64Withdrawn.AsSpan(90)) == 0,
+    "and shutdown zeroes PREF64's scaled lifetime without dropping the option");
 
 // --- RFC 8781's PREF64 option -------------------------------------------------------------------------
 // The prefix the DNS64 synthesized with, put on the link so a host that forms addresses for itself forms
@@ -798,6 +913,44 @@ Expect(Host.Describe(new byte[]
         0x45, 0, 0, 24, 0, 0, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 198, 51, 100, 1, 0x30, 0x39, 0x01, 0xbb,
     }) == "tcp 192.0.2.1:12345 -> 198.51.100.1:443",
     "an IPv4 packet still reads exactly as before, so the v6 branch did not take it over");
+
+// --- the WAN address NAT66 would write as its source, chosen from what one interface holds -----------
+// GlobalUnicast reads the interface; these judge the choice itself, so a host without IPv6 still says
+// whether the rules held. RFC 4193 §3 leaves fc00::/7 for local use, so it is never the public source, and
+// RFC 4291 §2.5.7 makes a zoned address reachable only on its link.
+var wanLow = IPAddress.Parse("2001:db8:1:f18::1");
+var wanHigh = IPAddress.Parse("2001:db8:1:f19::1");
+var neverASource = new[]
+{
+    IPAddress.Parse("fe80::1"), IPAddress.Parse("ff02::1:2"), IPAddress.Parse("fd12:3456:789a:bcde::1"),
+    IPAddress.Parse("fc00::1"), IPAddress.Parse("2001:0000:4136:e378:8000:63bf:33f3:c772"),
+    IPAddress.IPv6Loopback, IPAddress.IPv6Any, IPAddress.Parse("::ffff:192.0.2.1"),
+    IPAddress.Parse("2001:db8:1:f18::1%5"),
+};
+Expect(Host.SelectGlobalUnicast(neverASource) is null,
+    "a link-local, multicast, unique-local, Teredo, loopback, unspecified or zoned address is never the source");
+// Kept apart from the list above because IPAddress.ScopeId refuses a non-IPv6 address: a pick that tests the
+// family second turns this case into an exception, so the suite has to name which of the two outcomes happened.
+string v4Only;
+try
+{
+    v4Only = Host.SelectGlobalUnicast([IPAddress.Loopback]) is null ? "none" : "picked";
+}
+catch (Exception ex)
+{
+    v4Only = $"threw {ex.GetType().Name}";
+}
+Expect(v4Only == "none",
+    "an interface whose only address is IPv4 gives no source rather than picking it or throwing on it");
+Expect(Host.SelectGlobalUnicast([.. neverASource, wanHigh, wanLow]) == wanLow,
+    "and the real candidates are still picked from among them");
+Expect(Host.SelectGlobalUnicast([wanHigh, wanLow]) == wanLow,
+    "an interface holding two global unicast addresses gives the lowest");
+Expect(Host.SelectGlobalUnicast([wanHigh, wanLow], wanHigh) == wanHigh,
+    "the address the table already holds wins even against a lower one, because the reply leg's filter names it");
+Expect(Host.SelectGlobalUnicast([wanLow], wanHigh) == wanLow,
+    "and a held address the interface no longer carries is replaced by the one it does");
+Expect(Host.SelectGlobalUnicast([]) is null, "an interface with no IPv6 address gives no source");
 
 // --- Pref64: the IPv4-embedded address arithmetic, against RFC 6052's own layout ---------------------
 // The six lengths of §2.1 and the figure of §2.2: the four octets begin where the prefix ends, and where

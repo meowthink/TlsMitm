@@ -3,16 +3,21 @@ using System.Net.Sockets;
 
 namespace Router;
 
-// The IPv6 side: one DHCPv6 client asking the WAN for a prefix, and the Router Advertisements that hand
-// that prefix to the LAN. The two halves share one thread because they share state - the advertisement is
-// built from the delegation, and a prefix that changes has to be withdrawn before the new one is offered -
-// and one thread is what keeps them from needing a lock between them.
-//
-// The route is not translated: with a delegated prefix the LAN addresses are real addresses, so the
-// host's own forwarding carries a client's packet and this class only makes the WAN give it one and the
-// LAN's hosts use it.
+// The IPv6 side: a DHCPv6 client asking the WAN for a prefix, and the Router Advertisements that give the
+// LAN an address. A fixed ULA is advertised independently of the delegation; without one, the first /64
+// of the delegation is advertised as before. One thread owns both because the resolver option is shared
+// state and an address must be withdrawn before it is removed.
 public sealed class V6Router
 {
+    internal enum PdPrefixAction { Install, Withdraw, Keep }
+
+    // A fixed ULA belongs to startup and shutdown; a delegation may replenish fallback DNS but cannot
+    // install or withdraw the LAN prefix, reset its advertisement schedule, or move its resolver listener.
+    internal static PdPrefixAction PrefixAction(Ula64? fixedLan, PdStep step) =>
+        fixedLan is not null ? PdPrefixAction.Keep
+        : step is PdWithdrawn ? PdPrefixAction.Withdraw
+        : PdPrefixAction.Install;
+
     private static readonly IPAddress AllRelayAgents = IPAddress.Parse(Dhcp6.AllRelayAgentsAndServers);
     private static readonly IPAddress AllNodes = IPAddress.Parse("ff02::1");
     private static readonly IPAddress AllRouters = IPAddress.Parse("ff02::2");
@@ -41,7 +46,7 @@ public sealed class V6Router
     // promptly when an address is refused for some other reason.
     private static readonly TimeSpan UsableAddressWait = TimeSpan.FromSeconds(4);
 
-    // RFC 8415 §12: the IAID "MUST be consistent across restarts of the DHCP client", and "if the client
+    // RFC 9915 §12: the IAID "MUST be consistent across restarts of the DHCP client", and "if the client
     // uses only one IAID, it can use a well-known value". This client has exactly one IA_PD on this
     // interface, so a constant is the value that stays stable.
     private const uint Iaid = 0x524F5636;
@@ -51,9 +56,10 @@ public sealed class V6Router
     private readonly IPAddress _lanLinkLocal;
     private readonly byte[] _lanMac;
     private readonly uint _mtu;
-    private readonly UdpClient _dhcp;
+    private readonly UdpClient? _dhcp;
     private readonly Socket _icmp;
-    private readonly PdClient _pd;
+    private readonly PdClient? _pd;
+    private readonly Ula64? _ula;
 
     private RaSchedule? _ra;
     // The solicitations waiting for their answer. One slot used to be enough for the single host a home
@@ -67,6 +73,9 @@ public sealed class V6Router
     private const int MaxPendingAnswers = 64;
     private Dhcp6Prefix? _installed;
     private IPAddress? _installedAddress;
+    private IPAddress? _ulaAddress;
+    private bool _ownsInstalledAddress;
+    private bool _ownsUlaAddress;
     private DateTime _preferredUntil;
     private DateTime _validUntil;
     private IReadOnlyList<byte[]> _dns = Array.Empty<byte[]>();
@@ -86,15 +95,14 @@ public sealed class V6Router
     // is already receiving were built with.
     public Pref64Config? Pref64 { get; set; }
 
-    // Raised on this thread with the address the delegation installed on the LAN interface, and with null
-    // when it is taken back. A socket bound to an address no interface holds fails, so the resolver's
-    // IPv6 listener is opened from here instead of at startup beside the IPv4 one. The handler reports
-    // whether its UDP listener bound: naming an address nothing listens on is the failure this choice
-    // exists to avoid, so a bind that failed puts the delegation's own resolver back in the option.
+    // Raised on this thread with the address installed on the LAN interface, and with null when it is
+    // taken back. A socket bound to an address no interface holds fails, so the resolver's IPv6 listener
+    // is opened from here instead of at startup beside the IPv4 one. The handler reports whether its UDP
+    // listener bound: naming an address nothing listens on is the failure this choice exists to avoid.
     public event Func<IPAddress?, bool>? ResolverAddressChanged;
 
     private V6Router(string lanName, int lanIfIdx, IPAddress lanLinkLocal, byte[] lanMac,
-        uint mtu, UdpClient dhcp, Socket icmp, PdClient pd)
+        uint mtu, UdpClient? dhcp, Socket icmp, PdClient? pd, Ula64? ula)
     {
         _lanName = lanName;
         _lanIfIdx = lanIfIdx;
@@ -104,25 +112,11 @@ public sealed class V6Router
         _dhcp = dhcp;
         _icmp = icmp;
         _pd = pd;
+        _ula = ula;
     }
 
-    public static V6Router? Open(InterfaceInfo wan, InterfaceInfo lan)
+    public static V6Router? Open(InterfaceInfo wan, InterfaceInfo lan, Ula64? ula)
     {
-        if (Host.LinkLocal(wan.IfIdx) is not { } wanFound)
-        {
-            Console.WriteLine($"[Router] IPv6 off: {wan.Name} has no usable link-local address to ask for a prefix from.");
-            return null;
-        }
-        // The shell prints the zone as an interface index; WithScope puts the one we queried with back on
-        // after the parse dropped it.
-        var wanLink = WithScope(wanFound.Address, wan.IfIdx);
-        Console.WriteLine($"[Router] IPv6 WAN link-local on {wan.Name}: {wanLink} ({wanFound.State})");
-        var wanMac = Host.MacAddress(wan.Name);
-        if (wanMac is null)
-        {
-            Console.WriteLine($"[Router] IPv6 off: {wan.Name} reports no hardware address, so no DUID-LL can name this client.");
-            return null;
-        }
         if (Host.LinkLocal(lan.IfIdx) is not { } lanFound)
         {
             Console.WriteLine($"[Router] IPv6 off: {lan.Name} has no link-local address, which is the source a");
@@ -142,39 +136,15 @@ public sealed class V6Router
             return null;
         }
 
-        // A zero MTU means there is nothing to tell the LAN, and the builder then omits the option rather
-        // than advertising a link that cannot carry the IPv6 minimum.
         var mtu = Host.QueryMtu(wan.IfIdx) ?? 0;
-
-        UdpClient? dhcp = null;
-        Socket? icmp = null;
+        Socket? icmp;
         try
         {
-            dhcp = new UdpClient(AddressFamily.InterNetworkV6);
-            dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, true);
-            dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastLoopback, false);
-            // RFC 8415 §7.2: "Clients listen for DHCP messages on UDP port 546", on the link-local address
-            // of the interface the server is reached through. RFC 8415 §7.1 names the group a Solicit is
-            // sent to, and joining it is what lets an Advertise addressed there be delivered to this socket.
-            dhcp.Client.Bind(new IPEndPoint(wanLink, Dhcp6.ClientPort));
-            dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership,
-                new IPv6MulticastOption(AllRelayAgents, wan.IfIdx));
-            // ff02::1:2 is link-local multicast and the address carries no zone of its own, so the
-            // interface a Solicit leaves by is named here instead of being left to address resolution.
-            dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface,
-                wan.IfIdx);
-
             icmp = new Socket(AddressFamily.InterNetworkV6, SocketType.Raw, ProtocolType.IcmpV6);
-            // RFC 4861 §6.1.2: the IP hop limit of a Router Advertisement MUST be 255, and unicast answers
-            // to a solicitation are held to the same 255. The names below are ws2ipdef.h's
-            // IPV6_UNICAST_HOPS (4), IPV6_MULTICAST_HOPS (10) and IPV6_MULTICAST_IF (9), which are the
-            // values .NET's IpTimeToLive, MulticastTimeToLive and MulticastInterface carry.
             icmp.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastLoopback, false);
             icmp.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IpTimeToLive, (int)Ra6.HopLimit);
             icmp.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastTimeToLive, (int)Ra6.HopLimit);
             icmp.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface, lan.IfIdx);
-            // A solicitation is sent to the all-routers group; without joining it this host is not a
-            // recipient, and a host that just plugged in waits for the next periodic advertisement.
             icmp.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership,
                 new IPv6MulticastOption(AllRouters, lan.IfIdx));
             icmp.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
@@ -182,12 +152,53 @@ public sealed class V6Router
         catch (Exception ex) when (ex is SocketException or ArgumentException)
         {
             Console.WriteLine($"[Router] IPv6 off: {ex.GetType().Name}: {ex.Message}");
-            // The only well-known port asked for above is RFC 8415 §7.2's client port, and the message that
-            // comes back does not say who already has it, so the query that does is named here.
-            if (ex is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse })
-                Console.WriteLine("[Router]   holders of that port: Get-NetUDPEndpoint -LocalPort 546");
-            dhcp?.Dispose();
-            icmp?.Dispose();
+            return null;
+        }
+
+        UdpClient? dhcp = null;
+        PdClient? pd = null;
+        if (Host.LinkLocal(wan.IfIdx) is { } wanFound)
+        {
+            var wanLink = WithScope(wanFound.Address, wan.IfIdx);
+            Console.WriteLine($"[Router] IPv6 WAN link-local on {wan.Name}: {wanLink} ({wanFound.State})");
+            if (Host.MacAddress(wan.Name) is { } wanMac)
+            {
+                try
+                {
+                    dhcp = new UdpClient(AddressFamily.InterNetworkV6);
+                    dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.IPv6Only, true);
+                    dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastLoopback, false);
+                    dhcp.Client.Bind(new IPEndPoint(wanLink, Dhcp6.ClientPort));
+                    dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.AddMembership,
+                        new IPv6MulticastOption(AllRelayAgents, wan.IfIdx));
+                    dhcp.Client.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.MulticastInterface,
+                        wan.IfIdx);
+                    pd = new PdClient(Dhcp6.DuidLl(wanMac), Iaid, 60, Random.Shared.NextDouble);
+                    Console.WriteLine($"[Router] DHCPv6 PD from {wanLink} ({wan.Name}) as IAID {Iaid:x8}, " +
+                                      (ula is null
+                                          ? $"advertising on {lan.Name} when a prefix arrives"
+                                          : $"keeping {ula} on {lan.Name} independent of the delegation"));
+                }
+                catch (Exception ex) when (ex is SocketException or ArgumentException)
+                {
+                    Console.WriteLine($"[Router] DHCPv6 off: {ex.GetType().Name}: {ex.Message}");
+                    if (ex is SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse })
+                        Console.WriteLine("[Router]   holders of that port: Get-NetUDPEndpoint -LocalPort 546");
+                    dhcp?.Dispose();
+                    dhcp = null;
+                    pd = null;
+                }
+            }
+            else
+                Console.WriteLine($"[Router] DHCPv6 off: {wan.Name} reports no hardware address for a DUID-LL.");
+        }
+        else
+            Console.WriteLine($"[Router] DHCPv6 off: {wan.Name} has no link-local address to ask for a prefix from.");
+
+        if (pd is null && ula is null)
+        {
+            icmp.Dispose();
+            Console.WriteLine("[Router] IPv6 off: neither a fixed ULA nor DHCPv6-PD can provide a LAN prefix.");
             return null;
         }
 
@@ -198,10 +209,7 @@ public sealed class V6Router
         Console.WriteLine($"[Router] IPv6 on {lan.Name}: Windows' own Router Advertisements are " +
                           $"{advertiser ?? "unreadable"}");
 
-        var pd = new PdClient(Dhcp6.DuidLl(wanMac), Iaid, 60, Random.Shared.NextDouble);
-        Console.WriteLine($"[Router] DHCPv6 PD from {wanLink} ({wan.Name}) as IAID {Iaid:x8}, " +
-                          $"advertising on {lan.Name} when a prefix arrives");
-        return new V6Router(lan.Name, lan.IfIdx, lanLink, lanMac, mtu, dhcp, icmp, pd);
+        return new V6Router(lan.Name, lan.IfIdx, lanLink, lanMac, mtu, dhcp, icmp, pd, ula);
     }
 
     // One thread for the whole run: receive, retransmit, advertise. The 50 ms tick is far below any
@@ -209,15 +217,22 @@ public sealed class V6Router
     public void Run(CancellationToken token)
     {
         var buffer = new byte[1500];
-        _pd.Start(DateTime.UtcNow);
         try
         {
+            var now = DateTime.UtcNow;
+            _pd?.Start(now);
+            if (_ula is { } fixedLan && !InstallFixed(fixedLan, now))
+            {
+                Console.WriteLine("[Router] fixed ULA installation failed; stopping the IPv6 side rather than running without it.");
+                return;
+            }
             while (!token.IsCancellationRequested)
             {
-                var now = DateTime.UtcNow;
+                now = DateTime.UtcNow;
                 DrainDhcp6(now);
                 DrainSolicitations(now, buffer);
-                foreach (var step in _pd.Poll(now)) Apply(step, now);
+                if (_pd is { } pd)
+                    foreach (var step in pd.Poll(now)) Apply(step, now);
                 Timer(now);
                 Thread.Sleep(50);
             }
@@ -235,10 +250,11 @@ public sealed class V6Router
 
     private void DrainDhcp6(DateTime now)
     {
+        if (_dhcp is not { } dhcp || _pd is not { } pd) return;
         int available;
         try
         {
-            available = _dhcp.Available;
+            available = dhcp.Available;
         }
         catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
         {
@@ -250,17 +266,17 @@ public sealed class V6Router
             byte[] datagram;
             try
             {
-                datagram = _dhcp.Receive(ref from);
+                datagram = dhcp.Receive(ref from);
             }
             catch (SocketException ex)
             {
                 Console.WriteLine($"[Router] DHCPv6 receive failed: {ex.Message}");
                 return;
             }
-            foreach (var step in _pd.Receive(datagram, from.Address, now)) Apply(step, now);
+            foreach (var step in pd.Receive(datagram, from.Address, now)) Apply(step, now);
             try
             {
-                available = _dhcp.Available;
+                available = dhcp.Available;
             }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
             {
@@ -323,11 +339,12 @@ public sealed class V6Router
         switch (step)
         {
             case PdTransmit transmit:
-                // RFC 8415 §14: a client's messages go to All_DHCP_Relay_Agents_and_Servers, and the interface
+                if (_dhcp is not { } dhcp) break;
+                // RFC 9915 §14: a client's messages go to All_DHCP_Relay_Agents_and_Servers, and the interface
                 // they leave by is the socket's own IPV6_MULTICAST_IF rather than anything in the address.
                 try
                 {
-                    _dhcp.Send(transmit.Datagram, transmit.Datagram.Length,
+                    dhcp.Send(transmit.Datagram, transmit.Datagram.Length,
                         new IPEndPoint(AllRelayAgents, Dhcp6.ServerPort));
                     Console.WriteLine($"[Router] dhcp6 {transmit.Note} -> {AllRelayAgents}");
                 }
@@ -344,14 +361,55 @@ public sealed class V6Router
                                   (delegated.Dns.Count == 0
                                       ? ""
                                       : $", resolver option {string.Join(',', delegated.Dns.Select(Format))}"));
-                Install(delegated, now);
+                var delegatedAction = PrefixAction(_ula, delegated);
+                if (delegatedAction == PdPrefixAction.Install)
+                    Install(delegated, now);
+                else if (delegatedAction == PdPrefixAction.Keep && delegated.Dns.Count > 0)
+                    _dns = delegated.Dns;
                 break;
 
             case PdWithdrawn withdrawn:
                 Console.WriteLine($"[Router] dhcp6 prefix withdrawn: {withdrawn.Why}");
-                Withdraw(now);
+                var withdrawalAction = PrefixAction(_ula, withdrawn);
+                if (withdrawalAction == PdPrefixAction.Withdraw)
+                    Withdraw(now);
+                else if (withdrawalAction == PdPrefixAction.Keep)
+                    _dns = Array.Empty<byte[]>();
                 break;
         }
+    }
+
+    private bool InstallFixed(Ula64 fixedLan, DateTime now)
+    {
+        var address = fixedLan.Address;
+        if (!Host.AddIpv6Address(address, Ula64.Length, _lanIfIdx, out var created))
+        {
+            Console.WriteLine($"[Router] {fixedLan} is not installed, so it is not advertised.");
+            return false;
+        }
+
+        var (state, waited) = Host.WaitUsableAddress(address, _lanIfIdx, UsableAddressWait);
+        if (waited || !Host.IsUsable(state))
+        {
+            Console.WriteLine($"[Router] {address} on ifIdx {_lanIfIdx} reads {state ?? "absent"}" +
+                              (waited ? " after waiting for Duplicate Address Detection" : "") + ".");
+        }
+        if (!Host.IsUsable(state))
+        {
+            Console.WriteLine($"[Router] {fixedLan} is not usable, so it is not advertised.");
+            if (created) Host.RemoveIpv6Address(address, _lanIfIdx);
+            ResolverAddressChanged?.Invoke(null);
+            return false;
+        }
+
+        _ulaAddress = address;
+        _ownsUlaAddress = created;
+        _ra = new RaSchedule(now, Random.Shared.NextDouble, RaInterval);
+        _resolverListening = AnswersDnsItself && ResolverAddressChanged?.Invoke(address) == true;
+        Console.WriteLine($"[Router] LAN {address}/{Ula64.Length} on {_lanName} (ifIdx {_lanIfIdx}); " +
+                          $"advertising fixed {fixedLan} with lifetime {Ula64.LifetimeSeconds}s, " +
+                          (_mtu == 0 ? "no MTU option" : $"MTU {_mtu}") + ", " + ResolverText(address));
+        return true;
     }
 
     private void Install(PdDelegated delegated, DateTime now)
@@ -386,13 +444,14 @@ public sealed class V6Router
         if (_installed is null)
         {
             var address = InterfaceAddress(subnet);
-            if (!Host.AddIpv6Address(address, subnet.Length, _lanIfIdx))
+            if (!Host.AddIpv6Address(address, subnet.Length, _lanIfIdx, out var created))
             {
                 Console.WriteLine("[Router] the delegated prefix is not installed, so it is not advertised either.");
                 return;
             }
             _installed = subnet;
             _installedAddress = address;
+            _ownsInstalledAddress = created;
             _ra = new RaSchedule(now, Random.Shared.NextDouble, RaInterval);
             // Between the address going on the interface and the listeners being put on it: while Duplicate
             // Address Detection is still running the bind is refused, and the advertisement below would then
@@ -429,21 +488,46 @@ public sealed class V6Router
         _dns = Array.Empty<byte[]>();
     }
 
+    private void WithdrawFixed(DateTime now)
+    {
+        WithdrawRouters(now);
+        RemoveAddress();
+        _ra = null;
+        _answers.Clear();
+        _ulaAddress = null;
+        _dns = Array.Empty<byte[]>();
+    }
+
     private void WithdrawRouters(DateTime now)
     {
-        if (_installed is not { } prefix) return;
+        var prefix = _ulaAddress is not null ? _ula?.PrefixInformation : _installed;
+        if (prefix is not { } advertised) return;
         // RFC 4861 §6.2.5 allows up to MAX_FINAL_RTR_ADVERTISEMENTS final advertisements with a router
         // lifetime of zero; the prefix inside them carries both lifetimes at zero (RFC 4862 §5.5.3(e)).
-        var message = Ra6.Withdraw(Advertisement(prefix, 0, 0, 0, 0), _lanLinkLocal, AllNodes);
+        var message = Ra6.Withdraw(Advertisement(advertised, 0, 0, 0, 0), _lanLinkLocal, AllNodes);
         for (var i = 0; i < RaSchedule.MaxFinalAdvertisements; i++) Send(message, null);
-        Console.WriteLine($"[Router] advertised {prefix} with both lifetimes zero");
+        Console.WriteLine($"[Router] advertised {advertised} with both lifetimes zero");
     }
 
     private void RemoveAddress()
     {
-        if (_installedAddress is not { } address) return;
-        Host.RemoveIpv6Address(address, _lanIfIdx);
-        _installedAddress = null;
+        var address = _ulaAddress ?? _installedAddress;
+        if (address is null) return;
+        var owned = _ulaAddress is not null ? _ownsUlaAddress : _ownsInstalledAddress;
+        if (owned)
+            Host.RemoveIpv6Address(address, _lanIfIdx);
+        else
+            Console.WriteLine($"[Router] left pre-existing {address} on ifIdx {_lanIfIdx}");
+        if (_ulaAddress is not null)
+        {
+            _ulaAddress = null;
+            _ownsUlaAddress = false;
+        }
+        else
+        {
+            _installedAddress = null;
+            _ownsInstalledAddress = false;
+        }
         // The listener bound to it has to go with it: a socket left bound to an address that is no longer
         // installed keeps nothing reachable and reports nothing.
         ResolverAddressChanged?.Invoke(null);
@@ -470,17 +554,18 @@ public sealed class V6Router
 
     private void Advertise(DateTime now, IPAddress? unicastTo)
     {
-        if (_installed is not { } prefix) return;
-        var valid = Remaining(_validUntil, now);
-        var preferred = Remaining(_preferredUntil, now);
-        var advertisement = Advertisement(prefix, valid, preferred, DnsLifetime, RouterLifetime);
+        var prefix = _ula?.PrefixInformation ?? _installed;
+        if (prefix is not { } advertised) return;
+        var valid = _ula is null ? Remaining(_validUntil, now) : Ula64.LifetimeSeconds;
+        var preferred = _ula is null ? Remaining(_preferredUntil, now) : Ula64.LifetimeSeconds;
+        var advertisement = Advertisement(advertised, valid, preferred, DnsLifetime, RouterLifetime);
         var message = Ra6.Build(advertisement, _lanLinkLocal, unicastTo ?? AllNodes);
         // The line is the only view of an advertisement this program gets before a host answers it, so it
         // names what went where and with which lifetimes. The resolver half is named per advertisement and
         // not only at install, because whether this process listens on the LAN address can change between
         // the two, and which address the RDNSS option carries is the whole question a client's DNS answer
         // turns on.
-        Console.WriteLine($"[Router] ra {prefix} preferred {preferred}s valid {valid}s " +
+        Console.WriteLine($"[Router] ra {advertised} preferred {preferred}s valid {valid}s " +
                           $"from {_lanLinkLocal} to {unicastTo ?? AllNodes}, {ResolverOptions(advertisement)}");
         Send(message, unicastTo);
     }
@@ -499,18 +584,25 @@ public sealed class V6Router
             : ", no PREF64 option");
 
     private RaAdvertisement Advertisement(Dhcp6Prefix prefix, uint valid, uint preferred, uint dnsLifetime,
-        uint routerLifetime) => new()
+        uint routerLifetime)
     {
-        LinkLayerAddress = _lanMac,
-        Prefix = prefix,
-        PreferredLifetime = preferred,
-        ValidLifetime = valid,
-        Mtu = _mtu,
-        RouterLifetime = routerLifetime,
-        RecursiveDns = RecursiveDns(_resolverListening ? _installedAddress : null, _dns),
-        DnsLifetime = dnsLifetime,
-        Pref64 = Pref64 is { } advertised ? new Pref64Advertisement(advertised, Pref64Lifetime) : null,
-    };
+        var resolverAddress = _ulaAddress ?? _installedAddress;
+        var recursiveDns = RecursiveDns(_resolverListening ? resolverAddress : null, _dns);
+        if (_ula is { } fixedLan)
+            return fixedLan.Advertisement(_lanMac, _mtu, recursiveDns, Pref64);
+        return new RaAdvertisement
+        {
+            LinkLayerAddress = _lanMac,
+            Prefix = prefix,
+            PreferredLifetime = preferred,
+            ValidLifetime = valid,
+            Mtu = _mtu,
+            RouterLifetime = routerLifetime,
+            RecursiveDns = recursiveDns,
+            DnsLifetime = dnsLifetime,
+            Pref64 = Pref64 is { } advertised ? new Pref64Advertisement(advertised, Pref64Lifetime) : null,
+        };
+    }
 
     // The address the RDNSS option names (RFC 8106 §5.1). This process' own LAN address is what makes
     // every answer a LAN client gets pass through the resolver that takes the ECH configuration out of
@@ -549,13 +641,15 @@ public sealed class V6Router
     private void Shutdown()
     {
         var now = DateTime.UtcNow;
-        // RFC 8415 §18.2.7 orders the withdrawal before the Release datagram, and PdClient emits the two
+        // RFC 9915 §18.2.7 orders the withdrawal before the Release datagram, and PdClient emits the two
         // steps in that order; Apply handles each where it lands.
-        foreach (var step in _pd.Release(now)) Apply(step, now);
-        // Nothing bound means nothing to withdraw, and an address left by a crashed run is not this run's
-        // to keep: the LAN has no prefix behind it any more.
-        Withdraw(now);
-        _dhcp.Dispose();
+        if (_pd is { } pd)
+            foreach (var step in pd.Release(now)) Apply(step, now);
+        if (_ula is null)
+            Withdraw(now);
+        else
+            WithdrawFixed(now);
+        _dhcp?.Dispose();
         _icmp.Dispose();
         Console.WriteLine("[Router] IPv6 side stopped");
     }

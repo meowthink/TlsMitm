@@ -274,9 +274,9 @@ public sealed class NatTable
         var key = new MapKey(proto, src, srcPort);
         if (!_flows.TryGetValue(key, out var existing))
         {
-            var created = Create(key, dst);
+            var created = Create(key, dst, out var refusal);
             if (created == null)
-                return new NatOutcome(NatAction.Discard, "NAT port pool exhausted");
+                return new NatOutcome(NatAction.Discard, refusal);
             existing = created;
         }
 
@@ -291,14 +291,17 @@ public sealed class NatTable
         return new NatOutcome(NatAction.Snat);
     }
 
-    private Flow? Create(MapKey key, uint remote)
+    private Flow? Create(MapKey key, uint remote, out string why)
     {
         lock (_gate)
         {
             if (_flows.TryGetValue(key, out var raced))
+            {
+                why = "";
                 return raced;
+            }
 
-            var port = AllocatePortLocked(key.Proto, key.ClientPort);
+            var port = AllocatePortLocked(key.Proto, key.ClientPort, out why);
             if (port == 0) return null;
             var flow = new Flow(key, port, remote, _now());
             _flows[key] = flow;
@@ -318,13 +321,24 @@ public sealed class NatTable
     // mapped port the whole reverse key, so a client mapped onto a port a local socket is bound to has the
     // answer to that socket delivered to it instead. Skipping stays inside the parity, so REQ-4 survives a
     // held neighbour port - the slot simply moves on by two.
-    private ushort AllocatePortLocked(byte proto, ushort internalPort)
+    private ushort AllocatePortLocked(byte proto, ushort internalPort, out string why)
     {
         var parity = internalPort & 1;
         // Both readers are taken once, before the candidate loop, for the same reason as Nat64's allocator:
         // OtherMapped enumerates the NAT64 table's whole reverse view on every call, and the loop tries up
         // to PortSlots candidates under _gate, which the packet path also needs.
-        var localHeld = _localPorts is { } held ? new HashSet<ushort>(held(proto)) : null;
+        HashSet<ushort>? localHeld;
+        try
+        {
+            localHeld = _localPorts is { } held ? new HashSet<ushort>(held(proto)) : null;
+        }
+        catch (InvalidOperationException)
+        {
+            // The pool was not searched at all, so the reason says which input is missing rather than
+            // borrowing the full-pool wording a reader would act on differently.
+            why = "NAT allocation refused: this host's port table is unavailable";
+            return 0;
+        }
         var otherHeld = OtherMapped is { } claimed ? new HashSet<ushort>(claimed(proto)) : null;
         for (var step = 0; step < PortSlots; step++)
         {
@@ -342,9 +356,11 @@ public sealed class NatTable
                 continue;
             }
             _cursor = slot;
+            why = "";
             return candidate;
         }
         Interlocked.Increment(ref Exhausted);
+        why = "NAT port pool exhausted";
         return 0;
     }
 

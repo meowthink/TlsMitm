@@ -1,0 +1,3 @@
+﻿Invoke-Case D1-valid-zero 'if (valid > 0 && preferred <= valid && prefix is null)' 'if (preferred <= valid && prefix is null)' 'a zero-valid-lifetime prefix cannot shadow a later usable prefix (RFC 9915 §21.22)'
+Invoke-Case D2-preferred-over-valid 'if (valid > 0 && preferred <= valid && prefix is null)' 'if (valid > 0 && prefix is null)' 'a prefix whose preferred lifetime exceeds its valid lifetime is discarded (RFC 9915 §21.22)'
+Invoke-Case D3-last-prefix-wins 'if (valid > 0 && preferred <= valid && prefix is null)' 'if (valid > 0 && preferred <= valid)' 'a later invalid prefix does not displace an earlier valid delegation (RFC 9915 §21.22)'

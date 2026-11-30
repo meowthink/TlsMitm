@@ -200,25 +200,25 @@ The console is mirrored to `tlsmitm-<yyyyMMdd-HHmmss>.log` next to the executabl
 
 `Router/` is a second executable: a minimal stateful IPv4 NAT router between two of this host's interfaces,
 with a DHCP pool and a resolver on the LAN side so a device plugged into it gets an address and answers to a
-name, plus an IPv6 side that asks the WAN for a prefix and advertises it to the LAN. The interface holding
-the default gateway is the WAN side, the other one is the LAN side, and the device's cable goes there. It
-can run next to `TlsMitm`, and the two share only the P/Invoke surface, which `Router` links rather than
-copies.
+name, plus an IPv6 side that advertises either a fixed ULA or a delegated prefix to the LAN. The interface
+holding the default gateway is the WAN side, the other one is the LAN side, and the device's cable goes
+there. It can run next to `TlsMitm`, and the two share only the P/Invoke surface, which `Router` links rather
+than copies.
 
 ```powershell
 dotnet build Router
 # elevated:
 Router\bin\Debug\net10.0\Router.exe [--lan <ipv4>] [--wan <ipv4>] [--enable-forwarding] [--stop-ics]
     [--pool <ipv4>/<count>] [--scope <cidr>,<pool>/<count>,<router>[,<dns>]] [--lease <min>]
-    [--udp-timeout <sec>] [--dns <ipv4>] [--pref64 [<ipv6>/<len>]] [--nat64] [--no-dhcp] [--no-dns] [--no-v6]
-    [--allow-lan-in] [--trace <count>] [--stats <sec>]
+    [--udp-timeout <sec>] [--dns <ipv4>] [--lan6 <ipv6>/64] [--pref64 [<ipv6>/<len>]] [--nat64] [--nat66]
+    [--no-dhcp] [--no-dns] [--no-v6] [--allow-lan-in] [--trace <count>] [--stats <sec>]
 ```
 
 | flag | effect |
 | --- | --- |
 | *(none)* | WAN = the one interface with a default gateway, LAN = the one other interface without one; each side ambiguous is a refusal that lists the candidates and their media type |
 | `--lan <ipv4>` / `--wan <ipv4>` | pick the two sides by address instead |
-| `--enable-forwarding` | turn on per-interface IPv4 forwarding, then run (reversible) |
+| `--enable-forwarding` | turn on per-interface IPv4 and IPv6 forwarding, then run (reversible) |
 | `--stop-ics` | stop Internet Connection Sharing for this run; a running `SharedAccess` is a refusal without it (undo with `Start-Service SharedAccess`) |
 | `--allow-lan-in` | add the inbound allow rules for the listeners this run started — UDP on the ports they bound, TCP on 53 for the retry a truncated answer sends there — and remove them when the run ends |
 | `--pool <ipv4>/<count>` | DHCP range (default: 50 addresses from the LAN subnet's first, or every address in it if that is fewer) |
@@ -226,15 +226,26 @@ Router\bin\Debug\net10.0\Router.exe [--lan <ipv4>] [--wan <ipv4>] [--enable-forw
 | `--lease <min>` | lease length in minutes (default 1440) |
 | `--udp-timeout <sec>` | how long an idle UDP mapping lives (default 300, floor 120) |
 | `--dns <ipv4>` | upstream resolver (default: the one configured on the WAN interface) |
+| `--lan6 <ipv6>/64` | fixed locally assigned LAN prefix in `fd00::/8`, with no host bits set; installs `<prefix>::1`, advertises it with fixed 1800 s lifetimes and keeps DHCPv6-PD changes from removing it. Needs no WAN IPv6 address and no delegation. Packet translation is not enabled by this flag |
 | `--pref64 [<ipv6>/<len>]` | answer a AAAA question that has no AAAA of its own from the A records, under this prefix (bare: `64:ff9b::/96`); length is one of 32, 40, 48, 56, 64, 96 and no host bit may be set. The Router Advertisements carry the same prefix, in RFC 8781's PREF64 option. `--no-dns` refuses it |
 | `--nat64` | RFC 6146's stateful translator on the prefix `--pref64` names: a datagram from the LAN addressed inside it goes out as IPv4 from this host's WAN address with a port from 49152 up, and the answer to that port comes back. Needs `--pref64`; `--no-v6` refuses it |
+| `--nat66` | stateful IPv6 masquerade behind a WAN global-unicast address: endpoint-independent TCP/UDP/ICMPv6 mappings use 49152–65535 with source-port parity, recompute transport checksums, replay the address rewrite of every later fragment of a datagram (with a fresh Fragment Identification on the way out, where several LAN sources share one WAN address), refuse a first fragment unchanged when the fragment-record ceiling is full, and undo the rewrite in a quoted ICMPv6 error. Needs `--lan6`; `--no-v6` refuses it |
 | `--no-dhcp` / `--no-dns` | leave out either listener; the NAT does not need them |
-| `--no-v6` | leave out the IPv6 side (prefix delegation and Router Advertisements) |
-| `--trace <count>` | two sniff-only handles: the forward layer, printing what the main handle is offered, and the network layer's inbound path, printing only the LAN subnet's packets and the answers to mapped ports; a second pair does the same for IPv6, whose packets reach the main handle only under `--nat64` (`60` lines on each if `<count>` is omitted) |
+| `--no-v6` | leave out the IPv6 side (prefix delegation, fixed ULA and Router Advertisements) |
+| `--trace <count>` | two sniff-only handles: the forward layer, printing what the main handle is offered, and the network layer's inbound path, printing only the LAN subnet's packets and the answers to mapped ports; a second pair does the same for IPv6, whose packets reach the main handle only under `--nat64` or `--nat66` (`60` lines on each if `<count>` is omitted) |
 | `--stats <sec>` | interval for the mapping counters (default 30) |
 
-Both listeners bind the LAN's IPv4 address, and the resolver binds its IPv6 one as well once a delegation has
-installed it. The pool answers DISCOVER and REQUEST with this host as option 3
+A wired client can use IPv6 only with a fixed ULA and NAT66 behind an IPv6-capable WAN:
+
+```powershell
+Router\bin\Debug\net10.0\Router.exe --wan <wan-ipv4> --lan <lan-ipv4>/24 --enable-forwarding `
+    --lan6 fd12:3456:789a:bcde::/64 --no-dhcp --nat66
+```
+
+Add `--pref64 --nat64` to reach IPv4 destinations through DNS64 and NAT64 on the same IPv6-only LAN.
+
+Both listeners bind the LAN's IPv4 address, and the resolver binds its IPv6 one as well once the fixed ULA
+or a delegation has installed it. The pool answers DISCOVER and REQUEST with this host as option 3
 and option 6 and remembers the hostname from option 12; the resolver answers that name from the lease
 table without letting the query leave the host, and forwards every other name, caching it for the
 shortest TTL among its records. A question the upstream never answers costs its own client the transport
@@ -315,27 +326,25 @@ own high-port inbound traffic, stopping has to be unconditional: `Ctrl+C` shuts 
 interrupt handler — the only thing that releases a thread blocked in `WinDivertRecv` — and the process exits
 on its own if that has not finished 3 s later, so a diverted packet is never left stranded.
 
-The IPv6 side runs on its own thread and does not go through the NAT at all. It asks the WAN for a prefix
-with DHCPv6 prefix delegation (RFC 8415 §18.2: Solicit, Request, Renew, Rebind, Release, on UDP 547/546)
-and, when one arrives, puts the first /64 of it on the LAN interface and advertises it in Router
-Advertisements (RFC 4861 §4.2) — on-link and autonomous, with the lifetimes counted down as they run out.
-The same advertisement carries a recursive DNS server in the RDNSS option RFC 8106 §5.1 defines, because a
-host that configures itself from an advertisement never has the DHCPv6 conversation the address came in.
-Which server it names depends on whether this run answers DNS on that address: the resolver opens its IPv6
-listener when the delegation installs it and closes it when the address is taken back — after waiting for the
-address to leave Duplicate Address Detection, since RFC 4862 §5.4 keeps a tentative address off an interface and
-a bind on one is refused — so both families are served by the same table, the same cache and the same upstream
-socket, and an answer a client gets is one this resolver built. A listener that did not bind, or `--no-dns`,
-names the server the Reply answered with instead,
-because an address nothing listens on is worse than one this program does not control. The WAN's MTU goes
-in RFC 4861 §4.6.4's option when it could be read, and is left out when it could not. Because the LAN
-addresses are real addresses out of the delegated prefix, nothing is
-translated: the stack's own IPv6 forwarding carries a client's packet, and the only routing this program
-adds is the on-link route the LAN address brings with it. That per-interface IPv6 switch is separate from
-the IPv4 one, so `--enable-forwarding` sets both and the status of each family is printed at startup. A
-delegation that is withdrawn, or the end of the run, sends the final advertisements with zero lifetimes
-(RFC 4861 §6.2.5, RFC 4862 §5.5.3(e)) before the Release goes out (RFC 8415 §18.2.7), and then the LAN
-address is removed again. `--no-v6` leaves all of this out.
+The IPv6 side runs on its own thread and does not go through the IPv4 NAT. With `--lan6`, it installs
+`<prefix>::1` on the LAN interface and advertises that locally assigned /64 (RFC 4193 §3.2) on-link and
+autonomously, with fixed 1800 s prefix, router and resolver lifetimes. The DHCPv6-PD client still learns the
+WAN's resolver option, but its prefix is not installed or advertised in this mode; renewal, withdrawal and
+expiry cannot take the ULA or its DNS listener away. Without `--lan6`, the first /64 of a DHCPv6-PD delegation
+is advertised instead, with its remaining lifetimes counted down (RFC 9915 §18.2; RFC 4861 §4.2).
+
+Both paths wait for Duplicate Address Detection before opening the resolver's IPv6 listener, since RFC 4862
+§5.4 keeps a tentative address off an interface and a bind on one is refused. The RDNSS option (RFC 8106
+§5.1) names this host's LAN address only after that listener binds; otherwise it names the delegation's
+resolver when one is known. Both families use the same DNS table, cache and upstream socket. The WAN's MTU
+goes in RFC 4861 §4.6.4's option when it could be read. `--lan6` changes addressing only; `--nat66` adds
+stateful translation from that ULA to a global-unicast address this host owns on the WAN. It follows RFC 4787's
+endpoint-independent mapping and parity rules and the timer minima updated by RFC 7857; inbound TCP/UDP packets
+do not renew mappings. This is not RFC 6296's stateless 1:1 NPTv6. NAT64 claims its translation prefix first,
+so the two translators never map the same exit. Per-interface IPv6 forwarding is separate from IPv4, so
+`--enable-forwarding` sets both and prints each family's status. Shutdown sends final advertisements with
+zero lifetimes (RFC 4861 §6.2.5, RFC 4862 §5.5.3(e)), removes the LAN address and releases any PD binding
+(RFC 9915 §18.2.7). `--no-v6` leaves all of this out.
 
 `--pref64` turns the resolver into a DNS64 (RFC 6147). A AAAA answer the upstream gives is returned as it
 is; one that is empty, or that carries an RCODE other than 3, or that the upstream never sends, is answered
@@ -416,8 +425,9 @@ addressed to this host: `v6fwd` prints what Windows is forwarding, one line per 
 interface — a client's request at the WAN index, its answer at the LAN one — and `v6net` prints IPv6
 addressed to this host arriving on the LAN, which is where a client reaching the resolver's own listener
 shows. A transit packet Windows drops prints on neither leg, so the client's reply is the end-to-end
-judge. These two legs print no `take=` verdict — the main handle's filter is `ip`, so it can never take
-an IPv6 packet.
+judge. These two legs print no `take=` verdict. With `--nat66`, the main forward filter takes every IPv6
+packet, so extension headers cannot hide fragments; an IPv6 trace line therefore does not mean Windows
+dropped it.
 
 `tools\inject` writes a packet shaped like a leased client's, injects it inbound on an interface named by
 number with `Impostor` clear so a filter asking for `not impostor` takes it, and reads the network layer
@@ -541,10 +551,14 @@ suite's own loopback traffic and turns passing modes into false failures.
   recalculating call is handed each of the four shapes and the checksum it writes is compared with the
   RFC 8200 §8.1 figure computed by hand (a userspace helper: no handle, no driver, no admin).
 * `v6check` — the router's IPv6 side: the DHCPv6 prefix-delegation exchange (Solicit, Advertise, Request,
-  Reply, Renew, Rebind, Release, T1/T2 and the resolver option), the Router Advertisement read back octet
+  Reply, Renew, Rebind, Release, T1/T2, the resolver option, and the delegation that drops a prefix with a
+  zero valid lifetime instead of letting it shadow a usable one), the Router Advertisement read back octet
   by octet (flags, both lifetimes, MTU, RDNSS, PREF64 — whose 13-bit scaled lifetime and 3-bit prefix code
   share one short, so each is read from its own end of it — and its checksum against an independently built
-  pseudo-header), which address that RDNSS option names — this process' own when it answers, the
+  pseudo-header), the fixed ULA /64 parser — only `fd00::/8` parses, since that is what RFC 4193 §3.2
+  assigns for local use, while the rest of `fc00::/7` stays unassigned — and its host-owned `::1`
+  advertisement with unchanging lifetimes,
+  which address that RDNSS option names — this process' own when it answers, the
   delegation's when it does not, and no option at all when there is nothing to name — the withdrawal that
   precedes a Release, which takes a prefix away by zeroing its lifetime rather than by leaving the option
   out, the schedule the advertisements follow, and the IPv6 line `--trace` prints (the Next
@@ -571,6 +585,16 @@ suite's own loopback traffic and turns passing modes into false failures.
   crossed tuple, §4.2's type and code rows, RFC 1624 §2's update of the quoted checksum, the error-in-error,
   foreign-quote and truncated-quote refusals; §3.5.3's identifier, §3.4's fragment records and their DoS ceiling,
   §3.8's hairpin, and every discard naming the clause it obeys.
+* `nat66check` — stateful IPv6 masquerade judged with independent packet builders and checksum validation:
+  TCP/UDP/ICMPv6 in both directions, the two directions' separate entry conditions, endpoint-independent
+  reuse, two clients on one internal port, port parity and host-held exclusions, idle timers and TCP tuple
+  reuse, host-port read failure naming the missing table, WAN-address renewal, NAT64 precedence, extension
+  headers, first and later fragments, the outbound Fragment Identification that keeps two LAN sources sharing
+  one WAN address separable and its replay after a renewal, incremental checksums, quoted ICMPv6 errors
+  selected by that Identification, ambiguous fragment IDs, out-of-order fragment refusal, a full fragment
+  table refusing the first fragment unchanged in both directions, the compiled forward and reply filters,
+  malformed and zero-checksum UDP refusal, IPv4-mapped WAN refusal, outbound-only mapping refresh, the
+  fragment ceiling and renewal/translation exclusion.
 * `chainprobe floor` — the version floor the libssl terminator runs with, read from the first record it
   sends back to hellos that differ only in the version they offer: 1.2 and 1.3 must reach a ServerHello,
   1.0 and 1.1 must reach an alert, and a real `SslStream` client must terminate and be served.
@@ -611,10 +635,17 @@ and stopped on the way out).
   certificate. `assert` keeps the answers the proxy depends on — the options its legs set, and a loopback
   pair that agrees on one version the proxy terminates at, with 1.2 alone still terminable — and is what the
   offline suite runs; the rest is a report, since a host may disable a version.
-* `sabotage.sh` — the other kind of tool: `--source <file> --test <csproj> --artifact <dll> --run <exe>
-  --cases <file>` mutates one anchor at a time and reports what the suite turned red, so an assertion that
-  never bites is named instead of counted as passing. `tools\sabotage\siit.cases.sh` is the case list for
-  RFC 7915's SIIT pins. It edits a tracked file in place and restores it; the source has to be clean to start.
+* `sabotage.ps1` — the other kind of tool: `-Source <file> -Test <csproj> -Artifact <dll> -Run <exe>
+  -Cases <file>` mutates one anchor at a time and reports what the suite turned red, so an assertion that
+  never bites is named instead of counted as passing. The case lists are `tools\sabotage\siit.cases.ps1` for
+  RFC 7915's SIIT pins, `tools\sabotage\nat66.cases.ps1` for the NAT66 table, fragments and renewal,
+  `tools\sabotage\localports.cases.ps1` for the host-port table, `tools\sabotage\ula64.cases.ps1` for the
+  locally assigned prefix rule, `tools\sabotage\dhcp6.cases.ps1` for the delegation's prefix choice and
+  `tools\sabotage\host.cases.ps1` for which of the host's own addresses a translation may use as source.
+  It edits the source in place and restores it,
+  rebuilding at both ends so a mutation that fails to compile is reported instead of counted as a red suite;
+  `-AllowDirty` starts a run on a branch with uncommitted work. Run it with
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tools\sabotage.ps1`.
 
 ## Layout
 

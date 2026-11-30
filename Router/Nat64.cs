@@ -754,7 +754,15 @@ public sealed class Nat64
         // which is the lock the single forwarding thread needs for every packet. One snapshot is also the
         // more consistent read: a binding is picked against the ports as they stood when the allocation
         // began, not as they drift mid-way through it.
-        var localHeld = _localPorts is { } held ? new HashSet<ushort>(held(proto)) : null;
+        HashSet<ushort>? localHeld;
+        try
+        {
+            localHeld = _localPorts is { } held ? new HashSet<ushort>(held(proto)) : null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
         var otherHeld = _otherMapped is { } claimed ? new HashSet<ushort>(claimed(proto)) : null;
         if (clientPort >= floor && Available(proto, clientPort, localHeld, otherHeld)) return clientPort;
         var start = _cursor >= floor ? _cursor - floor : 0;
