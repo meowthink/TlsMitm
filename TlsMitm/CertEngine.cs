@@ -58,11 +58,19 @@ public class CertEngine
     }
 
     /// <summary>
-    /// True when the mode actually lets a client's classified trust pick the issuer. Without it the
-    /// per-process decision is only a log line and every leaf still comes from the Fiddler root.
+    /// True when a Node/Electron classification is expected to produce an emSign issuer. Otherwise the
+    /// per-process decision is only a classification, not the issuer used for the leaf.
     /// </summary>
     public bool HonorsClientTrust =>
         _mode is CertEngineMode.Auto or CertEngineMode.EmSignOnly && _emSignCas.Count > 0;
+
+    public string DescribeIssuer(ClientTrust trust) => _mode switch
+    {
+        CertEngineMode.FiddlerOnly => "Fiddler",
+        CertEngineMode.EmSignOnly => "emSign",
+        CertEngineMode.Rotate => "rotating Fiddler/emSign",
+        _ => trust == ClientTrust.NodeBundled && _emSignCas.Count > 0 ? "emSign" : "Fiddler"
+    };
 
     public IssuedCert GetCert(string hostname, ClientTrust trust = ClientTrust.WindowsStore)
     {

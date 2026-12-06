@@ -211,7 +211,7 @@ dotnet build Router
 Router\bin\Debug\net10.0\Router.exe [--lan <ipv4>] [--wan <ipv4>] [--enable-forwarding] [--stop-ics]
     [--pool <ipv4>/<count>] [--scope <cidr>,<pool>/<count>,<router>[,<dns>]] [--lease <min>]
     [--udp-timeout <sec>] [--dns <ipv4>] [--lan6 <ipv6>/64] [--pref64 [<ipv6>/<len>]] [--nat64] [--nat66]
-    [--no-dhcp] [--no-dns] [--no-v6] [--allow-lan-in] [--trace <count>] [--stats <sec>]
+    [--no-dhcp] [--no-dns] [--no-v6] [--add-lan-fw-rules] [--trace <count>] [--stats <sec>]
 ```
 
 | flag | effect |
@@ -220,7 +220,7 @@ Router\bin\Debug\net10.0\Router.exe [--lan <ipv4>] [--wan <ipv4>] [--enable-forw
 | `--lan <ipv4>` / `--wan <ipv4>` | pick the two sides by address instead |
 | `--enable-forwarding` | turn on per-interface IPv4 and IPv6 forwarding, then run (reversible) |
 | `--stop-ics` | stop Internet Connection Sharing for this run; a running `SharedAccess` is a refusal without it (undo with `Start-Service SharedAccess`) |
-| `--allow-lan-in` | add the inbound allow rules for the listeners this run started — UDP on the ports they bound, TCP on 53 for the retry a truncated answer sends there — and remove them when the run ends |
+| `--add-lan-fw-rules` | add temporary inbound Firewall rules for this run's LAN listeners — UDP plus TCP 53 — and remove them when the run ends |
 | `--pool <ipv4>/<count>` | DHCP range (default: 50 addresses from the LAN subnet's first, or every address in it if that is fewer) |
 | `--scope <cidr>,<pool>/<count>,<router>[,<dns>]` | a subnet behind a BOOTP relay agent, repeatable, one per subnet; `--pool` and the LAN interface still answer the requests this host hears directly |
 | `--lease <min>` | lease length in minutes (default 1440) |
@@ -277,7 +277,7 @@ resolver's TCP port is asked the same way the relay's was, with one SYN whose ar
 row (RFC 9293 §3.5: a lone SYN never reaches an accept queue), and that verdict only reports: a device
 that never sees a truncated answer never opens the connection, so the run goes on. A UDP port that heard
 nothing ends the run rather than waiting for a device that cannot get a lease, and the rule store is
-not consulted for either verdict. `--allow-lan-in` puts `router-lan-in` (UDP) and `router-dns-tcp-in`
+not consulted for either verdict. `--add-lan-fw-rules` puts `router-lan-in` (UDP) and `router-dns-tcp-in`
 (TCP 53) in the store for the listeners this run started and takes each back out when the run ends.
 
 ```powershell

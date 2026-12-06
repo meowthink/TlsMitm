@@ -121,12 +121,12 @@ public class MitmProxy
                 ClientProcess.Identify(clientAddress, clientPort, out var firstSighting), clientAddress);
             if (firstSighting)
             {
-                var wanted = identity.Trust == ClientTrust.NodeBundled ? "emSign" : "Fiddler";
-                var caveat = identity.Trust == ClientTrust.NodeBundled && !_certEngine.HonorsClientTrust
+                var served = _certEngine.DescribeIssuer(identity.Trust);
+                var caveat = identity.Trust == ClientTrust.NodeBundled && served == "Fiddler"
                     ? " - but this engine cannot serve it; restart with --emsign"
                     : "";
                 Console.WriteLine($"[Client] {clientAddress}:{clientPort} pid {identity.Pid}: " +
-                    $"{identity.Label} -> {wanted} chain{caveat}");
+                    $"{identity.Label} -> {served} chain{caveat}");
             }
 
             using var realServer = await ConnectExemptedAsync(origIp, origPort, ct);
@@ -660,11 +660,12 @@ public class MitmProxy
     /// measured on the builds this host runs, not a property of RFC 8701, which only registers the
     /// values <see cref="IsGrease"/> matches.
     /// </summary>
-    private static ClientTrust ResolveTrust(ClientIdentity identity, ClientHelloInfo? hello)
+    private ClientTrust ResolveTrust(ClientIdentity identity, ClientHelloInfo? hello)
     {
         if (identity.Ambiguous && hello?.Grease == true)
         {
-            Console.WriteLine($"[Client] pid {identity.Pid}: GREASE in ClientHello, Chromium stack -> Fiddler chain");
+            Console.WriteLine($"[Client] pid {identity.Pid}: GREASE in ClientHello, Chromium stack -> " +
+                $"{_certEngine.DescribeIssuer(ClientTrust.WindowsStore)} chain");
             return ClientTrust.WindowsStore;
         }
         return identity.Trust;

@@ -192,7 +192,7 @@ async Task<int> RunModeAsync(string mode)
     using var crlService = CrlService.Start(rootForClient);
     // emSign mode is the one that proves the libssl client leg: the leaf must be issued by a CA that
     // Node/Electron trust natively, and only a client outside the Windows trust store can judge that.
-    var emSignCas = mode is "emsign" or "auto" or "handshake-abort" ? LoadEmSignCas() : new List<EmSignCa>();
+    var emSignCas = mode is "emsign" or "auto" or "handshake-abort" or "grease" ? LoadEmSignCas() : new List<EmSignCa>();
     var certEngine = new CertEngine(rootForClient, emSignCas,
         mode == "auto" ? CertEngineMode.Auto
             : emSignCas.Count > 0 ? CertEngineMode.EmSignOnly : CertEngineMode.FiddlerOnly, crlService);
@@ -263,7 +263,7 @@ async Task<int> RunModeAsync(string mode)
         else if (mode == "grease")
         {
             // Parsing only: the decision is made before any socket exists, so no traffic is needed.
-            await CheckGreaseAsync(notes, failures);
+            await CheckGreaseAsync(proxy, certEngine, rootForClient, emSignCas, notes, failures);
         }
         else if (mode == "rootcheck")
         {
@@ -2903,12 +2903,13 @@ async Task<int> RunModeAsync(string mode)
 
     // The per-connection half of the chain decision: a process that hosts both TLS stacks is told apart
     // by its ClientHello. Synthetic hellos exercise the parser without needing a real Chromium client.
-    static async Task CheckGreaseAsync(List<string> notes, List<string> failures)
+    static async Task CheckGreaseAsync(MitmProxy proxy, CertEngine engine, X509Certificate2 root,
+        List<EmSignCa> emSignCas, List<string> notes, List<string> failures)
     {
         var parser = typeof(MitmProxy).GetMethod("ReadClientHelloAsync",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
         var resolve = typeof(MitmProxy).GetMethod("ResolveTrust",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
 
         async Task<object> ParseAsync(byte[] flight)
         {
@@ -2939,13 +2940,51 @@ async Task<int> RunModeAsync(string mode)
         if (!alpn.Contains("http/1.1")) failures.Add("grease: ALPN was not parsed");
 
         var ambiguous = new ClientIdentity(ClientTrust.NodeBundled, 1, "test", true, "code.exe");
-        var decided = (ClientTrust)resolve.Invoke(null, new object?[] { ambiguous, chromium })!;
-        var kept = (ClientTrust)resolve.Invoke(null, new object?[] { ambiguous, node })!;
+        var decided = (ClientTrust)resolve.Invoke(proxy, new object?[] { ambiguous, chromium })!;
+        var kept = (ClientTrust)resolve.Invoke(proxy, new object?[] { ambiguous, node })!;
         if (decided != ClientTrust.WindowsStore)
             failures.Add("grease: an ambiguous process sending GREASE was not moved to the Fiddler chain");
         if (kept != ClientTrust.NodeBundled)
             failures.Add("grease: an ambiguous process without GREASE lost its emSign chain");
         notes.Add($"grease: ambiguous pid -> chromium='{decided}' node='{kept}'");
+
+        var classify = typeof(ClientProcess).GetMethod("Classify",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var fixtureDir = Path.Combine(AppContext.BaseDirectory, "electron-classify-fixture");
+        var resourcesDir = Path.Combine(fixtureDir, "resources");
+        var fixtureAsar = Path.Combine(resourcesDir, "app.asar");
+        Directory.CreateDirectory(resourcesDir);
+        File.WriteAllText(fixtureAsar, "");
+        try
+        {
+            var electronImage = Path.Combine(fixtureDir, "MiniMax Code.exe");
+            var browserImage = Path.Combine(AppContext.BaseDirectory, "browser-classify-fixture", "msedge.exe");
+            var electronChild = (ClientIdentity)classify.Invoke(null,
+                new object?[] { 4242, electronImage, $"\"{electronImage}\" --type=utility" })!;
+            var browserChild = (ClientIdentity)classify.Invoke(null,
+                new object?[] { 4243, browserImage, $"\"{browserImage}\" --type=renderer" })!;
+
+            if (electronChild.Trust != ClientTrust.NodeBundled || !electronChild.Ambiguous ||
+                electronChild.Label != "MiniMax Code.exe (electron child)")
+                failures.Add($"grease: an Electron --type child was not left for the hello to decide ({electronChild.Trust}, ambiguous={electronChild.Ambiguous}, '{electronChild.Label}')");
+            if (browserChild.Trust != ClientTrust.WindowsStore || browserChild.Ambiguous ||
+                browserChild.Label != "msedge.exe (chromium child)")
+                failures.Add($"grease: a browser --type child lost its direct Fiddler classification ({browserChild.Trust}, ambiguous={browserChild.Ambiguous}, '{browserChild.Label}')");
+
+            var electronGrease = (ClientTrust)resolve.Invoke(proxy, new object?[] { electronChild, chromium })!;
+            var electronPlain = (ClientTrust)resolve.Invoke(proxy, new object?[] { electronChild, node })!;
+            if (electronGrease != ClientTrust.WindowsStore)
+                failures.Add("grease: an Electron child sending GREASE was not moved to the Fiddler chain");
+            if (electronPlain != ClientTrust.NodeBundled)
+                failures.Add("grease: an Electron child without GREASE lost its emSign chain");
+            notes.Add($"grease: electron child -> chromium='{electronGrease}' node='{electronPlain}'");
+        }
+        finally
+        {
+            File.Delete(fixtureAsar);
+            Directory.Delete(resourcesDir);
+            Directory.Delete(fixtureDir);
+        }
 
         // A client with no PID - every forwarded LAN client - has no local process to judge it by, so
         // --emsign has to give it the same chain --emsign-only gives everyone.
@@ -2967,6 +3006,40 @@ async Task<int> RunModeAsync(string mode)
         if (keptOwned.Trust != ClientTrust.WindowsStore || keptOwned.Label != "curl.exe")
             failures.Add("grease: a client with a PID lost its per-process chain");
         notes.Add($"grease: no pid -> remote='{remote.Trust}' local='{local.Trust}' owned='{keptOwned.Trust}'");
+
+        void ExpectIssuer(CertEngine check, ClientTrust trust, string expected, string what)
+        {
+            var actual = check.DescribeIssuer(trust);
+            if (actual != expected)
+                failures.Add($"{what}: described '{actual}', expected '{expected}'");
+        }
+
+        if (emSignCas.Count == 0)
+        {
+            failures.Add("grease: no emSign intermediates loaded, so --emsign-only chain selection could not be checked");
+            return;
+        }
+
+        ExpectIssuer(engine, ClientTrust.WindowsStore, "emSign", "grease: probe engine for a Windows-store client");
+        ExpectIssuer(engine, ClientTrust.NodeBundled, "emSign", "grease: probe engine for a Node client");
+
+        var fiddlerEngine = new CertEngine(root, null, CertEngineMode.FiddlerOnly);
+        var forcedEngine = new CertEngine(root, emSignCas, CertEngineMode.EmSignOnly);
+        var autoEngine = new CertEngine(root, emSignCas, CertEngineMode.Auto);
+        var rotatingEngine = new CertEngine(root, emSignCas, CertEngineMode.Rotate);
+
+        ExpectIssuer(fiddlerEngine, ClientTrust.WindowsStore, "Fiddler", "grease: Fiddler mode for a Windows-store client");
+        ExpectIssuer(fiddlerEngine, ClientTrust.NodeBundled, "Fiddler", "grease: Fiddler mode for a Node client");
+        ExpectIssuer(forcedEngine, ClientTrust.WindowsStore, "emSign", "grease: forced emSign mode for a Windows-store client");
+        ExpectIssuer(forcedEngine, ClientTrust.NodeBundled, "emSign", "grease: forced emSign mode for a Node client");
+        ExpectIssuer(autoEngine, ClientTrust.WindowsStore, "Fiddler", "grease: auto mode for a Windows-store client");
+        ExpectIssuer(autoEngine, ClientTrust.NodeBundled, "emSign", "grease: auto mode for a Node client");
+        ExpectIssuer(rotatingEngine, ClientTrust.WindowsStore, "rotating Fiddler/emSign", "grease: rotate mode");
+
+        var forcedLeaf = forcedEngine.GetCert("grease-forced.example", ClientTrust.WindowsStore).Leaf;
+        if (!EmSignCa.KnownIntermediates.Any(ca => forcedLeaf.Issuer.Contains(ca.Name, StringComparison.OrdinalIgnoreCase)))
+            failures.Add($"grease: emSign-only mode served a non-emSign issuer '{forcedLeaf.Issuer}'");
+        notes.Add($"grease: emsign-only issuer='{forcedLeaf.Issuer}'");
     }
 
     // Minimal but structurally valid ClientHello: TLS 1.2 record, SNI and ALPN present, and optionally a

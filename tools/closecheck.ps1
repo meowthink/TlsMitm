@@ -23,7 +23,7 @@ $ErrorActionPreference = 'Continue'
 $shapes = @{
     router  = @{ exe = "$RepoRoot\Router\bin\Debug\net10.0\Router.exe"
                  rules = 'router-lan-in', 'router-dns-tcp-in'
-                 extra = '--allow-lan-in', '--stats', '10' }
+                 extra = '--add-lan-fw-rules', '--stats', '10' }
     tlsmitm = @{ exe = "$RepoRoot\TlsMitm\bin\Debug\net10.0\TlsMitm.exe"
                  rules = 'tlsmitm-relay-in'
                  extra = '--allow-relay-in' }

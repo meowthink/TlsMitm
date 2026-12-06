@@ -11,23 +11,42 @@ using static TlsMitm.WinDivertPInvoke;
 // The same clock the proxy's log carries, so one run's two consoles can be lined up line by line.
 Console.SetOut(new TimestampWriter(Console.Out));
 
-// A minimal IPv4 router: the host's own forwarding does the routing and this adds the stateful NAT
-// Windows does not, by rewriting the address and transport identifiers of the packets forwarding hands
-// over. It shares nothing with TlsMitm at runtime, and the two sit on different capture points: this one
-// is the forwarding path, the proxy's is this machine's own traffic, so a flow forwarded here is not a
+// The host's own forwarding does the routing, and this adds the stateful IPv4 NAT and IPv6 translation
+// Windows does not provide, by rewriting the address and transport identifiers of the packets forwarding
+// hands over. It shares nothing with TlsMitm at runtime, and the two sit on different capture points: this
+// one is the forwarding path, the proxy's is this machine's own traffic, so a flow forwarded here is not a
 // flow the proxy sees until something hands it over.
-Console.WriteLine("[Router] Minimal IPv4 NAT router (WinDivert)");
-Console.WriteLine("[Router] Usage: Router [--lan <ipv4>] [--wan <ipv4>] [--enable-forwarding] [--stop-ics] " +
-                  "[--pool <ipv4>/<count>] [--lease <min>] [--udp-timeout <sec>] [--dns <ipv4>] " +
-                  "[--scope <cidr>,<pool>/<count>,<router>[,<dns>]] [--no-dhcp] [--no-dns] [--no-v6] " +
-                  "[--lan6 <ipv6>/64] [--pref64 [<ipv6>/<len>]] [--nat64] [--nat66] " +
-                  "[--allow-lan-in] [--trace [<count>]] [--stats <sec>]");
+Console.WriteLine("[Router] IPv4/IPv6 NAT router (WinDivert)");
+Console.WriteLine("[Router] Requires: administrator (WinDivert; host forwarding, ICS and firewall changes)");
+Console.WriteLine("[Router] Usage: Router [options]");
+Console.WriteLine("[Router]   --lan <ipv4>          select the LAN address; auto-pick requires one unambiguous candidate");
+Console.WriteLine("[Router]   --wan <ipv4>          select the WAN address; auto-pick requires one default-gateway candidate");
+Console.WriteLine("[Router]   --enable-forwarding   enable IPv4 and IPv6 forwarding on both selected interfaces");
+Console.WriteLine("[Router]   --stop-ics            stop SharedAccess; Router always opens its own NAT path that conflicts with it");
+Console.WriteLine("[Router]   --pool <ipv4>/<count> DHCP pool (default: network+1, up to 50 addresses)");
+Console.WriteLine("[Router]   --lease <min>         DHCP lease length in minutes (default 1440)");
+Console.WriteLine("[Router]   --udp-timeout <sec>   UDP mapping idle timeout (default 300, floor 120)");
+Console.WriteLine("[Router]   --dns <ipv4>          upstream resolver (default: the WAN's configured server)");
+Console.WriteLine("[Router]   --scope <cidr>,<pool>/<count>,<router>[,<dns>]");
+Console.WriteLine("[Router]                         answer BOOTP relay requests for one subnet; repeatable");
+Console.WriteLine("[Router]   --no-dhcp             do not run the IPv4 lease server");
+Console.WriteLine("[Router]   --no-dns              do not run the LAN resolver");
+Console.WriteLine("[Router]   --no-v6               disable IPv6 LAN advertising, PD and translation");
+Console.WriteLine("[Router]   --lan6 <ipv6>/64      install and advertise a fixed LAN prefix; Router uses that prefix's ::1");
+Console.WriteLine("[Router]   --pref64 [<ipv6>/<len>] advertise and use this DNS64 prefix (default 64:ff9b::/96)");
+Console.WriteLine("[Router]   --nat64               translate Pref64 IPv6 traffic to the IPv4 WAN; needs --pref64");
+Console.WriteLine("[Router]   --nat66               translate the fixed --lan6 realm to the WAN IPv6 address; needs --lan6 and a WAN GUA");
+Console.WriteLine("[Router]   --add-lan-fw-rules   add temporary inbound Firewall rules for this run's LAN listeners");
+Console.WriteLine("[Router]                        the rules are removed when the run ends");
+Console.WriteLine("[Router]   --trace [<count>]     capture the first <count> trace packets per handle (default 60)");
+Console.WriteLine("[Router]   --stats <sec>         interval for the running counters (default 30)");
+Console.WriteLine();
 
 var lanArg = Host.OptionValue(args, "--lan");
 var wanArg = Host.OptionValue(args, "--wan");
 var enableForwarding = args.Contains("--enable-forwarding");
 var stopIcs = args.Contains("--stop-ics");
-var allowLanIn = args.Contains("--allow-lan-in");
+var addLanFwRules = args.Contains("--add-lan-fw-rules");
 var trace = args.Contains("--trace");
 // 60 was arbitrary and unusable on a busy host: the sniff budget was spent on this machine's own
 // traffic before a client could join. The count is the only way to aim it at a specific exchange.
@@ -639,9 +658,9 @@ if (probePorts.Count > 0)
         dnsTcpRuleOwned = AllowIn(DnsTcpRuleName, InboundFirewall.ProtoTcp, "TCP", DnsPorts.ServerPort.ToString(),
             "Inbound TCP to Router's resolver, where a client retries the answer a UDP one was truncated for");
 }
-else if (allowLanIn)
+else if (addLanFwRules)
 {
-    Console.WriteLine("[Router] --allow-lan-in concerns the LAN listeners, and none is running; nothing is added.");
+    Console.WriteLine("[Router] --add-lan-fw-rules concerns the LAN listeners, and none is running; nothing is added.");
 }
 
 bool AllowIn(string name, int protocol, string protocolName, string ports, string description)
@@ -657,7 +676,7 @@ bool AllowIn(string name, int protocol, string protocolName, string ports, strin
                           $"If it is what a killed run left behind: Remove-NetFirewallRule -DisplayName '{name}'");
         return false;
     }
-    if (!allowLanIn) return false;
+    if (!addLanFwRules) return false;
     // A close that lands while this run is still starting up has already released, and nothing will run
     // after the process dies: adding now would strand the rule with no one left to take it out.
     if (Volatile.Read(ref lanRulesReleased) != 0)
@@ -668,7 +687,7 @@ bool AllowIn(string name, int protocol, string protocolName, string ports, strin
     var added = InboundFirewall.Add(name, description, protocol, ports);
     Console.WriteLine(added
         ? $"[Router] Added '{name}' for {protocolName} {ports}; removed when this run ends"
-        : $"[Router] --allow-lan-in did not put '{name}' in the store (needs elevation)");
+        : $"[Router] --add-lan-fw-rules did not put '{name}' in the store (needs elevation)");
     return added;
 }
 
@@ -775,7 +794,7 @@ if (probePorts.Count > 0)
             {
                 Console.WriteLine($"[Router]   Add it with: New-NetFirewallRule -DisplayName '{LanRuleName}' -Direction Inbound");
                 Console.WriteLine($"[Router]                  -Protocol UDP -LocalPort {string.Join(',', probePorts)} -Action Allow -Profile Any");
-                Console.WriteLine("[Router]   or re-run with --allow-lan-in (needs elevation, removed again when the run ends).");
+                Console.WriteLine("[Router]   or re-run with --add-lan-fw-rules (needs elevation, removed again when the run ends).");
             }
 
             if (lanRuleOwned)
@@ -783,7 +802,7 @@ if (probePorts.Count > 0)
                 InboundFirewall.Remove(LanRuleName);
                 lanRuleOwned = false;
             }
-            // This return is a run end too, and a rule added under --allow-lan-in is this run's to take back.
+            // This return is a run end too, and a rule added under --add-lan-fw-rules is this run's to take back.
             if (dnsTcpRuleOwned)
             {
                 InboundFirewall.Remove(DnsTcpRuleName);
@@ -846,7 +865,7 @@ if (probePorts.Count > 0)
                     Console.WriteLine($"[Router]   Add it with: New-NetFirewallRule -DisplayName '{DnsTcpRuleName}'");
                     Console.WriteLine($"[Router]                  -Direction Inbound -Protocol TCP -LocalPort {DnsPorts.ServerPort} " +
                                       "-Action Allow -Profile Any");
-                    Console.WriteLine("[Router]   or re-run with --allow-lan-in (needs elevation, removed again when the run ends).");
+                    Console.WriteLine("[Router]   or re-run with --add-lan-fw-rules (needs elevation, removed again when the run ends).");
                 }
             }
         }
