@@ -45,7 +45,8 @@ per-client chain selection, a local CRL, and plain pcap output.
    (`captures/<host>_<time>_<id>.pcap`).
    Each file opens with a synthesized three-way handshake, so Wireshark reads one connection from
    its start rather than a fragment out of the middle.
-6. QUIC is dropped by long-header signature, so HTTP/3 clients fall back to TCP and stay visible.
+6. QUIC is dropped by a version-family packet signature (IETF v1/v2, IETF draft codepoints such as
+   draft-29, and Google QUIC Q/T labels including Q042), so HTTP/3 clients fall back to TCP and stay visible.
 7. Every Fiddler-root leaf carries a CRL distribution point served by the proxy itself on
    `http://127.0.0.1:8873/crl/<root-thumbprint>.crl`, so a validating client gets an answer.
 
@@ -186,8 +187,13 @@ Without `--lan6` a forwarded v6 flow is not diverted at all, and the run names t
 interface holds so that silence has a reason next to it.
 
 UDP is captured on the same bounds for one purpose: a QUIC datagram, recognised by its packet signature
-rather than a port, is dropped instead of routed, so the client falls back to the TCP above. Anything
-else is handed back to the lower-priority handles and Router forwards it as usual. A fragmented TCP
+rather than a port, is dropped instead of routed, so the client falls back to the TCP above. The signature
+handles both header families: IETF-style long headers (IETF v1/v2, `0xff000001`..`0xff0000ff` drafts, and
+Google Q/T labels such as Q042/Q046/Q050/T050/T051) and the older GQUIC public-flags header (Q000-Q045,
+including Q039/Q042/Q043/Q044). In the legacy header, bits 2-3 select a 0-, 1-, 4- or 8-byte Connection ID
+and Version follows it, rather than being assumed to start at offset 9. Final v1/v2 packets must still
+carry the RFC 9000 Fixed Bit; older draft/Google labels are recognised even when that bit is clear.
+Anything else is handed back to the lower-priority handles and Router forwards it as usual. A fragmented TCP
 datagram is left whole and unrewritten by the proxy: only the first fragment carries the header that names
 the flow, and the upper-layer checksum covers the reassembled segment together with the addresses the
 rewrite changes, so the pieces cannot be redirected one by one. That flow is therefore not intercepted —
