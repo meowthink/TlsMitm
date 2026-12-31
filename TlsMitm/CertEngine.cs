@@ -11,7 +11,7 @@ public enum CertEngineMode
     FiddlerOnly,      // Fiddler root certificate only
     EmSignOnly,       // emSign intermediate certificates only
     Rotate,            // Rotate between all CAs
-    Auto               // Per client: emSign for Node/Electron, Fiddler for everything else
+    Auto               // Per ClientHello: bundled-store stacks get emSign, Windows-store stacks get Fiddler
 }
 
 // The chain, when present, is the only way the intermediate and cross-signed root reach the client:
@@ -58,8 +58,8 @@ public class CertEngine
     }
 
     /// <summary>
-    /// True when a Node/Electron classification is expected to produce an emSign issuer. Otherwise the
-    /// per-process decision is only a classification, not the issuer used for the leaf.
+    /// True when a ClientHello classification is expected to produce an emSign issuer. Otherwise the
+    /// per-connection decision is only a classification, not the issuer used for the leaf.
     /// </summary>
     public bool HonorsClientTrust =>
         _mode is CertEngineMode.Auto or CertEngineMode.EmSignOnly && _emSignCas.Count > 0;
@@ -69,7 +69,7 @@ public class CertEngine
         CertEngineMode.FiddlerOnly => "Fiddler",
         CertEngineMode.EmSignOnly => "emSign",
         CertEngineMode.Rotate => "rotating Fiddler/emSign",
-        _ => trust == ClientTrust.NodeBundled && _emSignCas.Count > 0 ? "emSign" : "Fiddler"
+        _ => trust == ClientTrust.BundledStore && _emSignCas.Count > 0 ? "emSign" : "Fiddler"
     };
 
     public IssuedCert GetCert(string hostname, ClientTrust trust = ClientTrust.WindowsStore)
@@ -80,7 +80,7 @@ public class CertEngine
             return _cache.GetOrAdd(hostname,
                 h => new Lazy<IssuedCert>(() => GenerateLeafCert(h, ClientTrust.WindowsStore))).Value;
 
-        var prefix = trust == ClientTrust.NodeBundled && _emSignCas.Count > 0 ? "emsign|" : "fiddler|";
+        var prefix = trust == ClientTrust.BundledStore && _emSignCas.Count > 0 ? "emsign|" : "fiddler|";
         return _cache.GetOrAdd(prefix + hostname,
             _ => new Lazy<IssuedCert>(() => GenerateLeafCert(hostname, trust))).Value;
     }
@@ -190,7 +190,7 @@ public class CertEngine
             CertEngineMode.FiddlerOnly => new SigningAuthority { Certificate = _fiddlerRoot },
             CertEngineMode.EmSignOnly => GetNextEmSignCa(),
             CertEngineMode.Rotate => GetNextRotatedCa(),
-            CertEngineMode.Auto => trust == ClientTrust.NodeBundled && _emSignCas.Count > 0
+            CertEngineMode.Auto => trust == ClientTrust.BundledStore && _emSignCas.Count > 0
                 ? GetNextEmSignCa()
                 : new SigningAuthority { Certificate = _fiddlerRoot },
             _ => new SigningAuthority { Certificate = _fiddlerRoot }

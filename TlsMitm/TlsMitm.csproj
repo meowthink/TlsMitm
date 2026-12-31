@@ -14,6 +14,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\tools\hellofingerprint\ClientHello.cs" Link="HelloFingerprint\ClientHello.cs" />
+    <Compile Include="..\tools\hellofingerprint\Ja4.cs" Link="HelloFingerprint\Ja4.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="openssl\libssl-3-x64.dll" LogicalName="TlsMitm.openssl.libssl-3-x64.dll" />
     <EmbeddedResource Include="openssl\libcrypto-3-x64.dll" LogicalName="TlsMitm.openssl.libcrypto-3-x64.dll" />
     <None Update="openssl\LICENSE.txt">

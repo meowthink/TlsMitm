@@ -84,13 +84,23 @@ Two roots are usable, and no single chain satisfies both kinds of client:
 | client | chain | why |
 | --- | --- | --- |
 | Windows/SChannel clients (Chromium network service, curl, .NET, svchost) | Fiddler root | they read the Windows store |
-| Node, Electron main process, Node-type utilities | emSign intermediate | they only trust their bundled store |
+| Node/OpenSSL clients and Electron's Node stack | emSign intermediate | they verify against a bundled store |
 
-`--emsign` maps the client's ephemeral port to a PID, reads its command line, and picks per
-connection: emSign for Node/Electron, the Fiddler root for everything else; a GREASE-bearing
-ClientHello from an ambiguous PID is treated as Chromium. A flow with no PID — every forwarded LAN
-client, and any local flow the TCP table cannot name — gets emSign, the same chain `--emsign-only`
-gives everyone.
+`--emsign` classifies each connection from its ClientHello before it consults the owning process.
+Exact JA3 fast paths cover measured defaults; structural rules cover other builds of the same TLS
+families: GREASE plus h2/ECH and a modern compact cipher set identifies the Chromium family, while
+no GREASE plus a large OpenSSL cipher/signature set identifies the Node/OpenSSL family. Older
+OpenSSL defaults are recognized by their legacy cipher and signature markers. The log records JA3,
+JA4, the family, confidence and reason for every decision.
+
+The chain mapping follows the trust-source difference: Chromium normally uses system-installed roots,
+while older OpenSSL/Node builds ship a CA bundle. The fingerprint identifies the stack family; the
+family selects which of those two trust sources is expected.
+
+Process identity is only a fallback for an unknown or unparseable hello. A flow with no PID — every
+forwarded LAN client, and any local flow the TCP table cannot name — is still classified by its
+ClientHello; only an unmatched hello falls back to emSign. A fingerprint identifies a TLS stack, not
+a proof of its trust store, so the fallback remains deliberately conservative.
 
 ## Prerequisites
 
@@ -144,7 +154,7 @@ TlsMitm\bin\Debug\net10.0\TlsMitm.exe [--emsign | --emsign-only | --rotate] [--n
 | flag | effect |
 | --- | --- |
 | *(none)* | Fiddler chain for everyone; ECH downgrade on |
-| `--emsign` | per-process chain selection; a client with no PID gets emSign |
+| `--emsign` | per-ClientHello chain selection; process identity is the fallback |
 | `--emsign-only` | emSign chain for every client |
 | `--rotate` | alternate between the Fiddler root and the emSign intermediates |
 | `--no-ech-downgrade` | relay ECH hellos blind instead of terminating them |
@@ -174,8 +184,8 @@ address and the injected packet has to name that address's interface as the one 
 receive is strong-host, so a datagram arriving on one interface addressed to another's is discarded.
 That is what makes the stack hand the packet to the
 listener, and the socket, chain and relay below are the shared ones. A LAN client has no process here,
-so `--emsign` gives it the emSign chain (see above), and `--pid`/`--process` only name local
-processes, so they do not narrow a forwarded flow. Forwarding has to be on for that interface
+so `--emsign` classifies its ClientHello (see above), and `--pid`/`--process` only name local processes,
+so they do not narrow a forwarded flow. Forwarding has to be on for that interface
 (`Router --enable-forwarding`), while DHCP and DNS stay with Router.
 
 One interface can hold both families, and the one capture leg serves both. `--lan6` names the address a
@@ -472,7 +482,7 @@ suite's own loopback traffic and turns passing modes into false failures.
   refusal and unreadable-stream cases, RPC's near-probe records and its accepted replies that fail one clause
   of the grant, XMPP's nameless-hello leaf verdict, FTPS passive/active/clear, ALPN including the `sunrpc`
   identifier a granted RPC probe carries over both legs, IPv6, implicit TLS without
-  SNI, emSign and per-process chains, 0-RTT, the same hello offered to each of the two terminators, the ECH
+   SNI, emSign and per-ClientHello chains, 0-RTT, the same hello offered to each of the two terminators, the ECH
   hello terminated and relayed blind, close_notify
   via a strict Schannel client, a Node client that refuses the flight and must leave its handshake in an
   `*_aborted.pcap`, an upstream that refuses the composed hello and must leave the session to a blind
@@ -623,6 +633,9 @@ and stopped on the way out).
 * `closecheck.ps1` — whether a run takes its inbound rule back when the console closes without cleaning up.
   `-Program router` or `tlsmitm`, needs elevation, and its second run (`taskkill /F`) is the control: residue
   there is the point. `-SelfTest` drives its two abort branches without writing anything.
+* `trustcheck` — the Hello-first chain classifier on measured and synthetic ClientHellos: exact JA3 fast
+   paths, Chromium and Node/OpenSSL structural rules, an older OpenSSL default, and the unknown/no-hello
+   fallback. It also pins that a Chromium hello overrides a bundled-store process fallback.
 * `tools\dns65check <resolver> <name> [name...]` — builds a type-65 query and prints the SvcParamKeys of the
   answer, which is where a live `ech` parameter is visible. Reads only.
 * `tools\pdprobe <link-local> <ifIdx> [seconds] [iaid]` — drives Router's own DHCPv6-PD client on one

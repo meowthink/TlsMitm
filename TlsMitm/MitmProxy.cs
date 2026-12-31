@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using HelloFingerprint;
 
 namespace TlsMitm;
 
@@ -114,19 +115,14 @@ public class MitmProxy
             var (clientAddress, clientPort) = (dest.ClientAddr, dest.ClientPort);
             Console.WriteLine($"[Proxy] {clientAddress}:{clientPort} -> original dest {origIp}:{origPort}");
 
-            // The chain a client accepts is not universal: Node/Electron verify against their bundled
-            // list (emSign roots), everything else against the Windows store (Fiddler root). Classify
-            // once per connection from the owning process; the result rides down to every leg.
+            // The process is only a fallback hint. The ClientHello read below is the primary evidence
+            // for which TLS stack, and therefore which trust material, this connection uses.
             var identity = ChainIdentity(
                 ClientProcess.Identify(clientAddress, clientPort, out var firstSighting), clientAddress);
             if (firstSighting)
             {
-                var served = _certEngine.DescribeIssuer(identity.Trust);
-                var caveat = identity.Trust == ClientTrust.NodeBundled && served == "Fiddler"
-                    ? " - but this engine cannot serve it; restart with --emsign"
-                    : "";
                 Console.WriteLine($"[Client] {clientAddress}:{clientPort} pid {identity.Pid}: " +
-                    $"{identity.Label} -> {served} chain{caveat}");
+                    $"{identity.Label} (fallback: {_certEngine.DescribeIssuer(identity.Trust)})");
             }
 
             using var realServer = await ConnectExemptedAsync(origIp, origPort, ct);
@@ -241,6 +237,7 @@ public class MitmProxy
         var ct = setup.Token;
         var (origIp, origPort) = (dest.OrigAddr, dest.OrigPort);
         var (clientHello, rawBytes) = await ReadClientHelloAsync(stream, firstByte, ct);
+        var fingerprint = ClientHello.Parse(rawBytes);
         var host = ResolveTlsHost(clientHello, dest);
         var helloStream = new PrefixedStream(rawBytes, stream);
         Console.WriteLine(clientHello?.ServerName != null
@@ -267,7 +264,7 @@ public class MitmProxy
         // kept using it, and a failed client leg is the §6.1.7 refusal. Neither is a timer, because a
         // GREASE-ECH connection (RFC 9849 §6.2.1) can finish the handshake and then sit idle.
         await MitmAsync(stream, rawBytes, serverStream, host, clientHello?.Alpn, dest,
-            ResolveTrust(identity, clientHello), identity.Pid, setup, echTerminate,
+            ResolveTrust(identity, clientHello, fingerprint), identity.Pid, setup, echTerminate,
             earlyData: clientHello?.EarlyData == true);
     }
 
@@ -613,6 +610,7 @@ public class MitmProxy
         }
 
         var (clientHello, rawBytes) = await ReadClientHelloAsync(clientRaw, first[0], ct);
+        var fingerprint = ClientHello.Parse(rawBytes);
         var host = ResolveTlsHost(clientHello, dest);
         var helloStream = new PrefixedStream(rawBytes, clientRaw);
         Console.WriteLine(clientHello?.ServerName != null
@@ -631,7 +629,7 @@ public class MitmProxy
         // server answer with only that identifier, and rules out the session if it does so incorrectly. A
         // hello that offered nothing leaves the client handshake first, as before.
         await MitmAsync(clientRaw, rawBytes, serverRaw, host, clientHello?.Alpn, dest,
-            ResolveTrust(identity, clientHello), identity.Pid, setup,
+            ResolveTrust(identity, clientHello, fingerprint), identity.Pid, setup,
             earlyData: clientHello?.EarlyData == true);
     }
 
@@ -645,7 +643,7 @@ public class MitmProxy
         if (identity.Pid != 0) return identity;
         return identity with
         {
-            Trust = ClientTrust.NodeBundled,
+            Trust = ClientTrust.BundledStore,
             Ambiguous = false,
             Label = IPAddress.IsLoopback(clientAddress)
                 ? identity.Label
@@ -654,21 +652,27 @@ public class MitmProxy
     }
 
     /// <summary>
-    /// Settles the chain for one connection. The owning process names most cases outright; when that
-    /// process hosts both TLS stacks (an Electron main process), the hello itself decides. Chromium's
-    /// BoringSSL always offers GREASE values and Node's OpenSSL never does - that asymmetry is
-    /// measured on the builds this host runs, not a property of RFC 8701, which only registers the
-    /// values <see cref="IsGrease"/> matches.
+    /// Settles the chain for one connection. The ClientHello is primary: it identifies the TLS stack
+    /// even when the owning process is unknown or hosts more than one stack. Process identity is used
+    /// only when the fingerprint rules have no confident answer.
     /// </summary>
-    private ClientTrust ResolveTrust(ClientIdentity identity, ClientHelloInfo? hello)
+    private ClientTrust ResolveTrust(ClientIdentity identity, ClientHelloInfo? hello, ClientHello? fingerprint)
     {
-        if (identity.Ambiguous && hello?.Grease == true)
+        var decision = TlsStackClassifier.Classify(fingerprint, identity.Trust,
+            $"process {identity.Label}");
+
+        if (fingerprint is null && identity.Ambiguous && hello?.Grease == true)
         {
-            Console.WriteLine($"[Client] pid {identity.Pid}: GREASE in ClientHello, Chromium stack -> " +
-                $"{_certEngine.DescribeIssuer(ClientTrust.WindowsStore)} chain");
-            return ClientTrust.WindowsStore;
+            decision = new TrustDecision(ClientTrust.WindowsStore, TlsStackFamily.Chromium,
+                TrustConfidence.Medium, "GREASE fallback from partial ClientHello parse");
         }
-        return identity.Trust;
+
+        var fingerprintText = fingerprint is null
+            ? "no fingerprint"
+            : $"ja3={fingerprint.Ja3()} ja4={fingerprint.Ja4()}";
+        Console.WriteLine($"[Trust] pid {identity.Pid}: {fingerprintText} {decision}; issuer=" +
+            $"{_certEngine.DescribeIssuer(decision.Trust)}");
+        return decision.Trust;
     }
 
     private async Task<UpstreamConnection?> ConnectExemptedAsync(IPAddress address, int port, CancellationToken ct)

@@ -6,18 +6,6 @@ using System.Text;
 
 namespace TlsMitm;
 
-/// <summary>
-/// Which store the client will verify a forged leaf against. There is no universal chain: Chromium
-/// (and any Schannel client) trusts the Windows store, which holds only the Fiddler root, while
-/// Node/Electron verify against the Mozilla list bundled into their binary, which holds the emSign
-/// roots and not the Fiddler one.
-/// </summary>
-public enum ClientTrust
-{
-    WindowsStore,
-    NodeBundled
-}
-
 /// <param name="Ambiguous">
 /// True when the process itself does not settle the question - an Electron main process runs Node's
 /// TLS stack and Chromium's networking code in one binary, so a single connection still has to be
@@ -27,10 +15,10 @@ public enum ClientTrust
 public readonly record struct ClientIdentity(ClientTrust Trust, int Pid, string Label, bool Ambiguous, string Image);
 
 /// <summary>
-/// Names the process that owns a client connection. The redirector hands the proxy the client's own
-/// address and ephemeral port (as the accepted socket's local side and remote port), so the owning
-/// PID comes straight out of the OS TCP table, and the command line tells Chromium's network service
-/// apart from an Electron main process - both are the same executable.
+/// Names the process that owns a client connection as a fallback hint. The redirector hands the proxy
+/// the client's own address and ephemeral port (as the accepted socket's local side and remote port), so
+/// the owning PID comes straight out of the OS TCP table. The ClientHello is the primary evidence; the
+/// command line only helps when that evidence is missing or inconclusive.
 /// </summary>
 public static class ClientProcess
 {
@@ -90,30 +78,30 @@ public static class ClientProcess
         // Electron's utilityProcess API runs Node in a --type=utility child; that child verifies with
         // the bundled list, unlike every other Chromium child.
         if (cmd.Contains("node.mojom.NodeService", StringComparison.OrdinalIgnoreCase))
-            return new ClientIdentity(ClientTrust.NodeBundled, pid, $"{exe} (electron node service)", false, exe);
+            return new ClientIdentity(ClientTrust.BundledStore, pid, $"{exe} (electron node service)", false, exe);
 
         // Renderers, GPU and the network service reach TLS through Schannel; the network service
         // is the one that carries page traffic. An Electron app can also fork a Node utility child with
         // --type=, so its hello decides which of the two stacks is actually speaking.
         if (cmd.Contains("--type=", StringComparison.OrdinalIgnoreCase))
             return electronApp
-                ? new ClientIdentity(ClientTrust.NodeBundled, pid, $"{exe} (electron child)", true, exe)
+                ? new ClientIdentity(ClientTrust.BundledStore, pid, $"{exe} (electron child)", true, exe)
                 : new ClientIdentity(ClientTrust.WindowsStore, pid, $"{exe} (chromium child)", false, exe);
 
         if (string.Equals(exe, "node.exe", StringComparison.OrdinalIgnoreCase))
-            return new ClientIdentity(ClientTrust.NodeBundled, pid, "node.exe", true, exe);
+            return new ClientIdentity(ClientTrust.BundledStore, pid, "node.exe", true, exe);
 
         // A packaged Electron app spawns its own Node children as "app.exe <script>.mjs <args>". That
         // argv has no --type=, so without this it would be logged as the main process even though it
         // is a separate process on the same bundled-store TLS stack.
         if (RunsNodeScript(cmd))
-            return new ClientIdentity(ClientTrust.NodeBundled, pid, $"{exe} (electron node worker)", true, exe);
+            return new ClientIdentity(ClientTrust.BundledStore, pid, $"{exe} (electron node worker)", true, exe);
 
         // An Electron main process has no --type= and verifies with its bundled list; the .asar
         // beside the executable is what distinguishes it from a Chromium browser process, which
         // does not run Node and whose own connections go through its network service child.
         if (electronApp)
-            return new ClientIdentity(ClientTrust.NodeBundled, pid, $"{exe} (electron main)", true, exe);
+            return new ClientIdentity(ClientTrust.BundledStore, pid, $"{exe} (electron main)", true, exe);
 
         return new ClientIdentity(ClientTrust.WindowsStore, pid, $"{exe} (no known bundling)", false, exe);
     }

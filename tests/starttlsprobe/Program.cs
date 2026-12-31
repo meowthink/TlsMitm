@@ -2920,8 +2920,12 @@ async Task<int> RunModeAsync(string mode)
             return tuple.GetType().GetField("Item1")!.GetValue(tuple)!;
         }
 
-        var chromium = await ParseAsync(BuildClientHello(grease: true));
-        var node = await ParseAsync(BuildClientHello(grease: false));
+        var chromiumFlight = BuildClientHello(grease: true);
+        var nodeFlight = BuildClientHello(grease: false);
+        var chromium = await ParseAsync(chromiumFlight);
+        var node = await ParseAsync(nodeFlight);
+        var chromiumFingerprint = HelloFingerprint.ClientHello.Parse(chromiumFlight);
+        var nodeFingerprint = HelloFingerprint.ClientHello.Parse(nodeFlight);
         if (chromium == null || node == null)
         {
             failures.Add("grease: a synthetic ClientHello failed to parse");
@@ -2939,12 +2943,14 @@ async Task<int> RunModeAsync(string mode)
         if (sn != "probe.test") failures.Add($"grease: SNI was not parsed (got '{sn}')");
         if (!alpn.Contains("http/1.1")) failures.Add("grease: ALPN was not parsed");
 
-        var ambiguous = new ClientIdentity(ClientTrust.NodeBundled, 1, "test", true, "code.exe");
-        var decided = (ClientTrust)resolve.Invoke(proxy, new object?[] { ambiguous, chromium })!;
-        var kept = (ClientTrust)resolve.Invoke(proxy, new object?[] { ambiguous, node })!;
+        var ambiguous = new ClientIdentity(ClientTrust.BundledStore, 1, "test", true, "code.exe");
+        var decided = (ClientTrust)resolve.Invoke(proxy,
+            new object?[] { ambiguous, chromium, chromiumFingerprint })!;
+        var kept = (ClientTrust)resolve.Invoke(proxy,
+            new object?[] { ambiguous, node, nodeFingerprint })!;
         if (decided != ClientTrust.WindowsStore)
             failures.Add("grease: an ambiguous process sending GREASE was not moved to the Fiddler chain");
-        if (kept != ClientTrust.NodeBundled)
+        if (kept != ClientTrust.BundledStore)
             failures.Add("grease: an ambiguous process without GREASE lost its emSign chain");
         notes.Add($"grease: ambiguous pid -> chromium='{decided}' node='{kept}'");
 
@@ -2964,18 +2970,20 @@ async Task<int> RunModeAsync(string mode)
             var browserChild = (ClientIdentity)classify.Invoke(null,
                 new object?[] { 4243, browserImage, $"\"{browserImage}\" --type=renderer" })!;
 
-            if (electronChild.Trust != ClientTrust.NodeBundled || !electronChild.Ambiguous ||
+            if (electronChild.Trust != ClientTrust.BundledStore || !electronChild.Ambiguous ||
                 electronChild.Label != "MiniMax Code.exe (electron child)")
                 failures.Add($"grease: an Electron --type child was not left for the hello to decide ({electronChild.Trust}, ambiguous={electronChild.Ambiguous}, '{electronChild.Label}')");
             if (browserChild.Trust != ClientTrust.WindowsStore || browserChild.Ambiguous ||
                 browserChild.Label != "msedge.exe (chromium child)")
                 failures.Add($"grease: a browser --type child lost its direct Fiddler classification ({browserChild.Trust}, ambiguous={browserChild.Ambiguous}, '{browserChild.Label}')");
 
-            var electronGrease = (ClientTrust)resolve.Invoke(proxy, new object?[] { electronChild, chromium })!;
-            var electronPlain = (ClientTrust)resolve.Invoke(proxy, new object?[] { electronChild, node })!;
+            var electronGrease = (ClientTrust)resolve.Invoke(proxy,
+                new object?[] { electronChild, chromium, chromiumFingerprint })!;
+            var electronPlain = (ClientTrust)resolve.Invoke(proxy,
+                new object?[] { electronChild, node, nodeFingerprint })!;
             if (electronGrease != ClientTrust.WindowsStore)
                 failures.Add("grease: an Electron child sending GREASE was not moved to the Fiddler chain");
-            if (electronPlain != ClientTrust.NodeBundled)
+            if (electronPlain != ClientTrust.BundledStore)
                 failures.Add("grease: an Electron child without GREASE lost its emSign chain");
             notes.Add($"grease: electron child -> chromium='{electronGrease}' node='{electronPlain}'");
         }
@@ -2993,12 +3001,12 @@ async Task<int> RunModeAsync(string mode)
         var unowned = new ClientIdentity(ClientTrust.WindowsStore, 0, "unknown (no TCP owner)", false, "");
         var remote = (ClientIdentity)chain.Invoke(null,
             new object?[] { unowned, IPAddress.Parse("192.168.122.50") })!;
-        if (remote.Trust != ClientTrust.NodeBundled || remote.Ambiguous)
+        if (remote.Trust != ClientTrust.BundledStore || remote.Ambiguous)
             failures.Add("grease: a client with no PID on the LAN did not get the emSign chain");
         if (remote.Label != "remote client (no process on this machine)")
             failures.Add($"grease: a LAN client with no PID was labelled '{remote.Label}'");
         var local = (ClientIdentity)chain.Invoke(null, new object?[] { unowned, IPAddress.Loopback })!;
-        if (local.Trust != ClientTrust.NodeBundled)
+        if (local.Trust != ClientTrust.BundledStore)
             failures.Add("grease: a local flow with no PID did not get the emSign chain");
         var owned = new ClientIdentity(ClientTrust.WindowsStore, 4242, "curl.exe", false, "curl.exe");
         var keptOwned = (ClientIdentity)chain.Invoke(null,
@@ -3021,7 +3029,7 @@ async Task<int> RunModeAsync(string mode)
         }
 
         ExpectIssuer(engine, ClientTrust.WindowsStore, "emSign", "grease: probe engine for a Windows-store client");
-        ExpectIssuer(engine, ClientTrust.NodeBundled, "emSign", "grease: probe engine for a Node client");
+        ExpectIssuer(engine, ClientTrust.BundledStore, "emSign", "grease: probe engine for a Node client");
 
         var fiddlerEngine = new CertEngine(root, null, CertEngineMode.FiddlerOnly);
         var forcedEngine = new CertEngine(root, emSignCas, CertEngineMode.EmSignOnly);
@@ -3029,11 +3037,11 @@ async Task<int> RunModeAsync(string mode)
         var rotatingEngine = new CertEngine(root, emSignCas, CertEngineMode.Rotate);
 
         ExpectIssuer(fiddlerEngine, ClientTrust.WindowsStore, "Fiddler", "grease: Fiddler mode for a Windows-store client");
-        ExpectIssuer(fiddlerEngine, ClientTrust.NodeBundled, "Fiddler", "grease: Fiddler mode for a Node client");
+        ExpectIssuer(fiddlerEngine, ClientTrust.BundledStore, "Fiddler", "grease: Fiddler mode for a Node client");
         ExpectIssuer(forcedEngine, ClientTrust.WindowsStore, "emSign", "grease: forced emSign mode for a Windows-store client");
-        ExpectIssuer(forcedEngine, ClientTrust.NodeBundled, "emSign", "grease: forced emSign mode for a Node client");
+        ExpectIssuer(forcedEngine, ClientTrust.BundledStore, "emSign", "grease: forced emSign mode for a Node client");
         ExpectIssuer(autoEngine, ClientTrust.WindowsStore, "Fiddler", "grease: auto mode for a Windows-store client");
-        ExpectIssuer(autoEngine, ClientTrust.NodeBundled, "emSign", "grease: auto mode for a Node client");
+        ExpectIssuer(autoEngine, ClientTrust.BundledStore, "emSign", "grease: auto mode for a Node client");
         ExpectIssuer(rotatingEngine, ClientTrust.WindowsStore, "rotating Fiddler/emSign", "grease: rotate mode");
 
         var forcedLeaf = forcedEngine.GetCert("grease-forced.example", ClientTrust.WindowsStore).Leaf;
@@ -3042,11 +3050,11 @@ async Task<int> RunModeAsync(string mode)
         notes.Add($"grease: emsign-only issuer='{forcedLeaf.Issuer}'");
     }
 
-    // Minimal but structurally valid ClientHello: TLS 1.2 record, SNI and ALPN present, and optionally a
-    // GREASE cipher suite in the list, which is the only marker that separates Chromium from Node. The
-    // ECH option appends a fake encrypted_client_hello (0xfe0d, RFC 9849 §5) whose payload is recognisable
-    // on the far side; it is a marker rather than a well-formed EncryptedClientHello, because nothing on
-    // either side has to decrypt it.
+    // Minimal but structurally valid ClientHello: TLS 1.2 record, SNI and ALPN present, with a GREASE
+    // cipher and h2 for the Chromium-shaped fixture, and a plain cipher list for the OpenSSL-shaped one.
+    // The ECH option appends a fake encrypted_client_hello (0xfe0d, RFC 9849 §5) whose payload is
+    // recognisable on the far side; it is a marker rather than a well-formed EncryptedClientHello,
+    // because nothing on either side has to decrypt it.
     static byte[] BuildClientHello(bool grease, bool ech = false)
     {
         var body = new List<byte> { 0x03, 0x03 };
@@ -3068,8 +3076,16 @@ async Task<int> RunModeAsync(string mode)
         extensions.AddRange(name);
 
         // application_layer_protocol_negotiation: list length (2), then length-prefixed entries.
-        var protocols = Encoding.ASCII.GetBytes("http/1.1");
-        var alpnData = new List<byte> { (byte)((protocols.Length + 1) >> 8), (byte)(protocols.Length + 1), (byte)protocols.Length };
+        // The Chromium-shaped fixture adds h2, which its structural ClientHello rule requires.
+        var protocolNames = grease ? new[] { "h2", "http/1.1" } : new[] { "http/1.1" };
+        var protocols = new List<byte>();
+        foreach (var protocol in protocolNames)
+        {
+            var bytes = Encoding.ASCII.GetBytes(protocol);
+            protocols.Add((byte)bytes.Length);
+            protocols.AddRange(bytes);
+        }
+        var alpnData = new List<byte> { (byte)(protocols.Count >> 8), (byte)protocols.Count };
         alpnData.AddRange(protocols);
         extensions.AddRange(new byte[] { 0x00, 0x10, (byte)(alpnData.Count >> 8), (byte)alpnData.Count });
         extensions.AddRange(alpnData);

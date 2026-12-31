@@ -21,6 +21,12 @@ public sealed class ClientHello
     public IReadOnlyList<byte[]> Alpn { get; private init; } = [];
     public int? MaxSupportedVersion { get; private init; }
     public bool Ech { get; private init; }
+    public bool HasGrease { get; private init; }
+
+    public bool OffersHttp2 => Alpn.Any(p => Encoding.ASCII.GetString(p) == "h2");
+    public bool OffersHttp1 => Alpn.Any(p => Encoding.ASCII.GetString(p) == "http/1.1");
+    public bool HasLegacyCipher => Ciphers.Contains(0x000a);
+    public bool HasDsaSha1 => SignatureAlgorithms.Contains(0x0201);
 
     public static bool IsGrease(int value) => (value & 0xf) == 0xa && (value >> 8) == (value & 0xff);
 
@@ -49,14 +55,15 @@ public sealed class ClientHello
         if (record.Length < p + 2) return null;
         var cipherBytes = Be16(record[p..]); p += 2;
         if (record.Length < p + cipherBytes + 1) return null;
-        var ciphers = ReadPairs(record.Slice(p, cipherBytes)); p += cipherBytes;
+        var grease = false;
+        var ciphers = ReadPairs(record.Slice(p, cipherBytes), ref grease); p += cipherBytes;
         var compBytes = record[p]; p += 1;
         if (record.Length < p + compBytes + 2) return null;
         p += compBytes;                                       // compression methods
         var extBytes = Be16(record[p..]); p += 2;
         if (record.Length < p + extBytes) return null;
 
-        var parts = new HelloParts { Ciphers = ciphers };
+        var parts = new HelloParts { Ciphers = ciphers, Grease = grease };
         var exts = record.Slice(p, extBytes);
         while (exts.Length >= 4)
         {
@@ -80,18 +87,20 @@ public sealed class ClientHello
             Alpn = parts.Alpn,
             MaxSupportedVersion = parts.MaxVersion,
             Ech = parts.Ech,
+            HasGrease = parts.Grease,
         };
     }
 
     private static int Be16(ReadOnlySpan<byte> s) => (s[0] << 8) | s[1];
 
-    private static int[] ReadPairs(ReadOnlySpan<byte> data)
+    private static int[] ReadPairs(ReadOnlySpan<byte> data, ref bool grease)
     {
         var list = new List<int>();
         for (var i = 0; i + 2 <= data.Length; i += 2)
         {
             var v = Be16(data[i..]);
-            if (!IsGrease(v)) list.Add(v);
+            if (IsGrease(v)) grease = true;
+            else list.Add(v);
         }
         return [.. list];
     }
@@ -101,6 +110,7 @@ public sealed class ClientHello
         public const int EncryptedClientHello = 0xfe0d;
 
         public int[] Ciphers = [];
+        public bool Grease;
         public readonly List<int> Extensions = [];
         public readonly List<int> Groups = [];
         public readonly List<int> PointFormats = [];
@@ -112,20 +122,22 @@ public sealed class ClientHello
 
         public void Add(int type, ReadOnlySpan<byte> body)
         {
-            if (!IsGrease(type)) Extensions.Add(type);
+            if (IsGrease(type)) Grease = true;
+            else Extensions.Add(type);
             switch (type)
             {
                 case 0x000a:   // supported_groups, RFC 8446 §4.2.7
-                    Groups.AddRange(Pairs(body));
+                    Groups.AddRange(Pairs(body, ref Grease));
                     break;
                 case 0x000b when body.Length >= 1:   // ec_point_formats: one length byte, then one per format
                     for (var i = 1; i <= Math.Min(body[0], body.Length - 1); i++)
                     {
-                        if (!IsGrease(body[i])) PointFormats.Add(body[i]);
+                        if (body[i] == 0x0a) Grease = true;
+                        else PointFormats.Add(body[i]);
                     }
                     break;
                 case 0x000d:   // signature_algorithms, RFC 8446 §4.2.3
-                    SigAlgs.AddRange(Pairs(body));
+                    SigAlgs.AddRange(Pairs(body, ref Grease));
                     break;
                 case 0x0000 when body.Length >= 5:   // server_name, RFC 6066 §3
                     var nameLen = Math.Min(Be16(body[3..]), body.Length - 5);
@@ -142,7 +154,7 @@ public sealed class ClientHello
                     break;
                 case 0x002b when body.Length >= 1:   // supported_versions, RFC 8446 §4.2.1: one length byte
                     var versions = body[1..Math.Min(1 + body[0], body.Length)];
-                    foreach (var v in ReadPairs(versions))
+                    foreach (var v in ReadPairs(versions, ref Grease))
                         if (MaxVersion is null || v > MaxVersion) MaxVersion = v;
                     break;
                 case EncryptedClientHello:
@@ -152,9 +164,9 @@ public sealed class ClientHello
 
             // The two 2-byte-element lists in a hello are both opaque <2..2^16-1> followed by the
             // elements, so one reader covers every case that needs one.
-            static int[] Pairs(ReadOnlySpan<byte> prefixed) => prefixed.Length < 2
+            static int[] Pairs(ReadOnlySpan<byte> prefixed, ref bool grease) => prefixed.Length < 2
                 ? []
-                : ReadPairs(prefixed[2..Math.Min(2 + Be16(prefixed), prefixed.Length)]);
+                : ReadPairs(prefixed[2..Math.Min(2 + Be16(prefixed), prefixed.Length)], ref grease);
         }
     }
 

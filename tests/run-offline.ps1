@@ -31,7 +31,11 @@ $failed = New-Object System.Collections.Generic.List[string]
 # emsign, emserve and fiddler modes are in the solution and built here but not run below - they need
 # real endpoints - which is what catches API drift in them.
 $t0 = [DateTime]::UtcNow
-dotnet build (Join-Path $root 'TlsMitm.slnx') -c $Configuration --nologo | Out-Null
+dotnet build (Join-Path $root 'TlsMitm.slnx') -c $Configuration --nologo -v:q -m:1
+if ($LASTEXITCODE -ne 0) {
+    # A cached restore is enough for the offline suite; a unreachable package source must not mask it.
+    dotnet build (Join-Path $root 'TlsMitm.slnx') -c $Configuration --no-restore --nologo -v:q -m:1
+}
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 Write-Host ("[run-offline] build {0:N1}s" -f ([DateTime]::UtcNow - $t0).TotalSeconds)
 
@@ -139,6 +143,10 @@ $hello = Join-Path $root "tools\hellofingerprint\bin\$Configuration\net10.0\hell
 $out = & $hello check 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) { $failed.Add('hellofingerprint'); Write-Host $out } else { Write-Host 'ok   hellofingerprint check' }
 
+$trust = Join-Path $root "tests\trustcheck\bin\$Configuration\net10.0\trustcheck.exe"
+$out = & $trust 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { $failed.Add('trustcheck'); Write-Host $out } else { Write-Host 'ok   trustcheck' }
+
 # tlsstackcheck assert keeps the two things the proxy's SChannel legs cannot work without: the options they
 # set are taken, and a loopback pair agrees on one version the proxy terminates at, with TLS 1.2 alone still
 # terminable. Which of 1.2 and 1.3 a 1.2|1.3 pair lands on is the host's answer, so it is not asserted. The
@@ -168,4 +176,4 @@ if ($failed.Count -gt 0) {
     exit 1
 }
 $modeCount = ($groups | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
-Write-Host "`n[run-offline] PASS - $modeCount starttlsprobe modes in $($groups.Count) processes + echcheck + natcheck + dns64check + dnsechcheck + nat64check + nat66check + flowcheck + swapcheck + pcapcheck + certcheck + fwcheck + servcheck + v6check + quiccheck + hellofingerprint + tlsstackcheck + chainprobe floor + no-sni-test"
+Write-Host "`n[run-offline] PASS - $modeCount starttlsprobe modes in $($groups.Count) processes + echcheck + natcheck + dns64check + dnsechcheck + nat64check + nat66check + flowcheck + swapcheck + pcapcheck + certcheck + fwcheck + servcheck + v6check + quiccheck + hellofingerprint + trustcheck + tlsstackcheck + chainprobe floor + no-sni-test"

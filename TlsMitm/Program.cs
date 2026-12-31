@@ -74,7 +74,7 @@ Console.CancelKeyPress += (_, e) =>
 Console.WriteLine("[Main] TlsMitm - WinDivert + MITM proxy (transparent)");
 Console.WriteLine("[Main] Requires: administrator (WinDivert); a root from --init-ca, --root, --root-thumbprint, or Fiddler");
 Console.WriteLine("[Main] Usage: TlsMitm [options]");
-Console.WriteLine("[Main]   --emsign, -e        choose the chain per client process; a client without a PID gets emSign");
+Console.WriteLine("[Main]   --emsign, -e        choose the chain per ClientHello; process identity is the fallback");
 Console.WriteLine("[Main]   --emsign-only       force the emSign chain for every client");
 Console.WriteLine("[Main]   --rotate            alternate between the Fiddler root and the emSign intermediates");
 Console.WriteLine("[Main]   --no-ech-downgrade  relay ECH hellos blind instead of terminating them");
@@ -117,8 +117,8 @@ if (useEmSign || emSignOnly || rotate)
 {
     emSignCas = LoadEmSignCas();
 
-    // --emsign decides per client from its PID, and a client with no PID - every forwarded LAN one -
-    // gets emSign, which is what --emsign-only gives everyone.
+    // --emsign decides per connection from its ClientHello. A client with no PID still has a hello,
+    // so forwarded traffic is classified by the same rules; only an unparseable hello falls back.
     if (emSignOnly)
         mode = CertEngineMode.EmSignOnly;
     else if (rotate)
@@ -259,10 +259,10 @@ if (lan != null)
     Console.WriteLine("[Main] for that interface (Router --enable-forwarding); DHCP and DNS stay with Router.");
     if (!useEmSign && !emSignOnly && !rotate)
     {
-        // A forwarded client is never in this machine's TCP table, so its chain cannot be chosen by
-        // process; --emsign is what decides it.
-        Console.WriteLine("[Main] This engine serves the Fiddler root to every client; run with --emsign to give a client");
-        Console.WriteLine("[Main] with no PID here the emSign chain instead.");
+        // A forwarded client is never in this machine's TCP table, but its ClientHello still carries
+        // the stack evidence --emsign uses.
+        Console.WriteLine("[Main] This engine serves the Fiddler root to every client; run with --emsign to classify");
+        Console.WriteLine("[Main] forwarded clients by ClientHello as well.");
     }
 }
 if (echDowngrade != null)
