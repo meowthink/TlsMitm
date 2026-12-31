@@ -255,9 +255,11 @@ public static unsafe class WinDivertPInvoke
         private IntPtr _handle;
 
         public IntPtr Handle => _handle;
+        public string Filter { get; }
 
         public WinDivertHandle(string filter, Layer layer = Layer.Network, short priority = 0, Flag flags = Flag.None)
         {
+            Filter = filter;
             var compiled = CompileFilter(filter, layer);
             _handle = WinDivertOpen(compiled, layer, priority, flags);
             if (_handle == IntPtr.Zero || _handle == new IntPtr(-1))

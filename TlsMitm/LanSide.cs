@@ -32,6 +32,13 @@ public sealed record LanSide(IPAddress Address, IPAddress Network, IPAddress Las
     // server at all and has to fall back to the TCP this process does intercept.
     public string UdpFilter => $"udp and {WithinSubnet}";
 
+    // A non-first fragment carries no UDP header, so the udp token above does not match it and WinDivert
+    // would let it pass without our policy seeing a fragment at all. The Phase 1b UDP plane opens with
+    // this wider filter so both the first and the later fragments reach UdpPacketParser (which returns
+    // Fragment and accepts them). QuicBlocker keeps the narrower filter: its old signature reader is not
+    // fragment-aware and must not be handed a non-first fragment's payload.
+    public string UdpOrFragmentFilter => $"(udp or fragment) and {WithinSubnet}";
+
     public static LanSide? Resolve(string text)
     {
         if (!IPAddress.TryParse(text, out var address) || address.AddressFamily != AddressFamily.InterNetwork)

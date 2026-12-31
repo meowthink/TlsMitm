@@ -135,6 +135,13 @@ $quic = Join-Path $root "tests\quiccheck\bin\$Configuration\net10.0\quiccheck.ex
 $out = & $quic 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) { $failed.Add('quiccheck'); Write-Host $out } else { Write-Host 'ok   quiccheck' }
 
+# udpcheck judges the Phase 1a UDP core: IPv4/IPv6/UDP parsing including options, extension chains and
+# fragment refusal, the RFC 7983 classifier plus QUIC version family, the bidirectional flow table, the
+# four verdicts and the IQuicPolicy seam, the LINKTYPE_RAW pcap writer, and the UDP PID owner table.
+$udp = Join-Path $root "tests\udpcheck\bin\$Configuration\net10.0\udpcheck.exe"
+$out = & $udp 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0) { $failed.Add('udpcheck'); Write-Host $out } else { Write-Host 'ok   udpcheck' }
+
 # hellofingerprint check judges both decoders against vectors that the algorithms' own publishers computed
 # from the same hellos: JA3 and JA4 for a client hello, JA3S and JA4S for a server hello. No capture, no
 # tshark and no network is needed here. The read of real captures is what the decoder is used for, and is
@@ -176,4 +183,4 @@ if ($failed.Count -gt 0) {
     exit 1
 }
 $modeCount = ($groups | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum
-Write-Host "`n[run-offline] PASS - $modeCount starttlsprobe modes in $($groups.Count) processes + echcheck + natcheck + dns64check + dnsechcheck + nat64check + nat66check + flowcheck + swapcheck + pcapcheck + certcheck + fwcheck + servcheck + v6check + quiccheck + hellofingerprint + trustcheck + tlsstackcheck + chainprobe floor + no-sni-test"
+Write-Host "`n[run-offline] PASS - $modeCount starttlsprobe modes in $($groups.Count) processes + echcheck + natcheck + dns64check + dnsechcheck + nat64check + nat66check + flowcheck + swapcheck + pcapcheck + certcheck + fwcheck + servcheck + v6check + quiccheck + udpcheck + hellofingerprint + trustcheck + tlsstackcheck + chainprobe floor + no-sni-test"

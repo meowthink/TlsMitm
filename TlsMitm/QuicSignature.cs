@@ -1,6 +1,27 @@
+using System.Buffers.Binary;
 using static TlsMitm.WinDivertPInvoke;
 
 namespace TlsMitm;
+
+/// <summary>
+/// Which QUIC family recognised a packet. This is a policy input, not just a label: the current UDP
+/// plane blocks every family, while a future QUIC MITM will be enabled for selected IETF versions
+/// first (IETF v1/v2) and leave legacy GQUIC on the forced-fallback path.
+/// </summary>
+internal enum QuicVersionFamily : byte
+{
+    None,
+    IetfV1,
+    IetfV2,
+    IetfDraft,
+    GQuic
+}
+
+internal readonly record struct QuicVersionInfo(QuicVersionFamily Family, uint Version, bool LongHeader)
+{
+    public bool IsQuic => Family != QuicVersionFamily.None;
+    public bool IsIetf => Family is QuicVersionFamily.IetfV1 or QuicVersionFamily.IetfV2 or QuicVersionFamily.IetfDraft;
+}
 
 /// <summary>
 /// Recognises version-bearing QUIC datagrams across both header families. IETF QUIC and newer GQUIC
@@ -44,33 +65,52 @@ internal static unsafe class QuicSignature
 
         dstPort = WinDivertPInvoke.NetToHost(udp->DstPort);
         var payload = (byte*)udp + sizeof(NativeUdpHeader);
-        return IsQuicPacket(payload, recvLen - headerLen - sizeof(NativeUdpHeader));
+        return TryDescribe(new ReadOnlySpan<byte>(payload, recvLen - headerLen - sizeof(NativeUdpHeader)), out _);
     }
 
-    public static bool IsQuicPacket(byte* payload, int payloadLen)
+    public static bool IsQuicPacket(byte* payload, int payloadLen) =>
+        TryDescribe(new ReadOnlySpan<byte>(payload, payloadLen), out _);
+
+    public static bool TryDescribe(ReadOnlySpan<byte> payload, out QuicVersionInfo info)
     {
-        if (payloadLen < 5) return false;
+        info = default;
+        if (payload.Length < 5) return false;
 
         // GQUIC through Q045 predates the IETF long header. Its client Initial carries PUBLIC_FLAG_VERSION
         // (0x01); bits 2-3 then encode a 0-, 1-, 4- or 8-byte Connection ID, so Version follows that CID
         // rather than sitting at one fixed offset. This covers Q039/Q042/Q043/Q044/Q045 deployments that
         // shortened the CID after negotiation, without a separate constant for every release.
-        if (IsLegacyGQuicPacket(payload, payloadLen)) return true;
+        if (IsLegacyGQuicPacket(payload, out var legacyVersion))
+        {
+            info = new QuicVersionInfo(QuicVersionFamily.GQuic, legacyVersion, LongHeader: false);
+            return true;
+        }
 
         // IETF QUIC and newer GQUIC put Version immediately after the Header Form byte. Header Form is
         // the version-independent discriminator; the final RFC's Fixed Bit requirement is kept for v1/v2,
         // but older draft/Google encodings are still recognised when that bit is clear. The structured
         // version value is what keeps accidental UDP matches rare.
         if ((payload[0] & 0x80) == 0) return false;
-        var version = ReadUInt32BigEndian(payload + 1);
-        if (version is not (QuicV1 or QuicV2)
-            && !IsGoogleQuicVersion(version)
-            && !IsIetfDraftVersion(version)) return false;
-        return (payload[0] & 0x40) != 0 || (version != QuicV1 && version != QuicV2);
+        var version = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(1, 4));
+        var family = VersionFamily(version);
+        if (family == QuicVersionFamily.None) return false;
+        if (version is QuicV1 or QuicV2 && (payload[0] & 0x40) == 0) return false;
+        info = new QuicVersionInfo(family, version, LongHeader: true);
+        return true;
     }
 
-    private static bool IsLegacyGQuicPacket(byte* payload, int payloadLen)
+    private static QuicVersionFamily VersionFamily(uint version)
     {
+        if (version == QuicV1) return QuicVersionFamily.IetfV1;
+        if (version == QuicV2) return QuicVersionFamily.IetfV2;
+        if (IsGoogleQuicVersion(version)) return QuicVersionFamily.GQuic;
+        if (IsIetfDraftVersion(version)) return QuicVersionFamily.IetfDraft;
+        return QuicVersionFamily.None;
+    }
+
+    private static bool IsLegacyGQuicPacket(ReadOnlySpan<byte> payload, out uint version)
+    {
+        version = 0;
         // Public Flags (1) + Connection ID (0/1/4/8) + Version (4). The two high bits must be clear in
         // this header format; requiring VERSION and rejecting RESET keeps an arbitrary UDP payload
         // containing a Q label from matching. Legacy Google labels run from Q000 through Q045; Q046 and
@@ -85,8 +125,8 @@ internal static unsafe class QuicSignature
             _ => 8
         };
         var versionOffset = 1 + cidLength;
-        if (payloadLen < versionOffset + 4) return false;
-        var version = ReadUInt32BigEndian(payload + versionOffset);
+        if (payload.Length < versionOffset + 4) return false;
+        version = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(versionOffset, 4));
         return version <= LegacyGQuicMax && IsGoogleQuicVersion(version)
             && (byte)(version >> 24) == (byte)'Q';
     }
@@ -110,7 +150,4 @@ internal static unsafe class QuicSignature
         version is > 0xff000000 and <= 0xff0000ff;
 
     private static bool IsAsciiDigit(byte value) => value is >= (byte)'0' and <= (byte)'9';
-
-    private static uint ReadUInt32BigEndian(byte* value) =>
-        ((uint)value[0] << 24) | ((uint)value[1] << 16) | ((uint)value[2] << 8) | value[3];
 }

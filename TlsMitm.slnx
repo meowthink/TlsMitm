@@ -13,6 +13,7 @@
     <Project Path="tests/pcapcheck/pcapcheck.csproj" />
     <Project Path="tests/v6check/v6check.csproj" />
     <Project Path="tests/quiccheck/quiccheck.csproj" />
+    <Project Path="tests/udpcheck/udpcheck.csproj" />
     <Project Path="tests/servcheck/servcheck.csproj" />
     <Project Path="tests/starttlsprobe/starttlsprobe.csproj" />
     <Project Path="tests/swapcheck/swapcheck.csproj" />
@@ -25,6 +26,7 @@
     <Project Path="tools/hellofingerprint/hellofingerprint.csproj" />
     <Project Path="tools/inject/inject.csproj" />
     <Project Path="tools/pdprobe/pdprobe.csproj" />
+    <Project Path="tools/udpbackendlive/udpbackendlive.csproj" />
     <Project Path="tools/tcpwitness/tcpwitness.csproj" />
     <Project Path="tools/tlsstackcheck/tlsstackcheck.csproj" />
   </Folder>

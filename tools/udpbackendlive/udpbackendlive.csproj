@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>udpbackendlive</AssemblyName>
+    <RootNamespace>UdpBackendLive</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- A live probe for the Windows backend, so it links the same source files the app builds rather
+         than referencing an exe whose internals are not visible. It needs administrator for WinDivert. -->
+    <Compile Include="..\..\TlsMitm\WinDivertNative.cs" Link="WinDivertNative.cs" />
+    <Compile Include="..\..\TlsMitm\LanSide.cs" Link="LanSide.cs" />
+    <Compile Include="..\..\TlsMitm\Ipv6Chain.cs" Link="Ipv6Chain.cs" />
+    <Compile Include="..\..\TlsMitm\QuicSignature.cs" Link="QuicSignature.cs" />
+    <Compile Include="..\..\TlsMitm\UdpPacket.cs" Link="UdpPacket.cs" />
+    <Compile Include="..\..\TlsMitm\UdpPacketParser.cs" Link="UdpPacketParser.cs" />
+    <Compile Include="..\..\TlsMitm\UdpProtocolClassifier.cs" Link="UdpProtocolClassifier.cs" />
+    <Compile Include="..\..\TlsMitm\UdpFlowTable.cs" Link="UdpFlowTable.cs" />
+    <Compile Include="..\..\TlsMitm\UdpPcapWriter.cs" Link="UdpPcapWriter.cs" />
+    <Compile Include="..\..\TlsMitm\UdpInterceptor.cs" Link="UdpInterceptor.cs" />
+    <Compile Include="..\..\TlsMitm\UdpBackendRules.cs" Link="UdpBackendRules.cs" />
+    <Compile Include="..\..\TlsMitm\IUdpPacketInterceptor.cs" Link="IUdpPacketInterceptor.cs" />
+    <Compile Include="..\..\TlsMitm\WinDivertUdpInterceptor.cs" Link="WinDivertUdpInterceptor.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="..\..\TlsMitm\windivert\x64\WinDivert.dll" LogicalName="TlsMitm.windivert.x64.WinDivert.dll" />
+    <EmbeddedResource Include="..\..\TlsMitm\windivert\x64\WinDivert64.sys" LogicalName="TlsMitm.windivert.x64.WinDivert64.sys" />
+    <None Include="..\..\TlsMitm\windivert\COPYING" Link="COPYING">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\TlsMitm\windivert\COPYING.LESSER" Link="COPYING.LESSER">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+</Project>

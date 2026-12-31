@@ -221,6 +221,11 @@ holding the default gateway is the WAN side, the other one is the LAN side, and 
 there. It can run next to `TlsMitm`, and the two share only the P/Invoke surface, which `Router` links rather
 than copies.
 
+The Forward loop applies the UDP policy before NAT: a QUIC datagram is dropped, ordinary UDP continues
+into the same NAT path, `ModifyAndPass` is rewritten and then translated, and `ModifyAndTake` is sent
+directly without NAT. Keeping the verdict and the NAT in one receive loop avoids a cross-handle
+reinjection that would bypass Router.
+
 ```powershell
 dotnet build Router
 # elevated:

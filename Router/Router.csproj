@@ -28,6 +28,15 @@
     <Compile Include="..\TlsMitm\InboundFirewall.cs" Link="InboundFirewall.cs" />
     <Compile Include="..\TlsMitm\RelayProbe.cs" Link="RelayProbe.cs" />
     <Compile Include="..\TlsMitm\Ipv6Chain.cs" Link="Ipv6Chain.cs" />
+    <Compile Include="..\TlsMitm\UdpPacket.cs" Link="UdpPacket.cs" />
+    <Compile Include="..\TlsMitm\UdpPacketParser.cs" Link="UdpPacketParser.cs" />
+    <Compile Include="..\TlsMitm\UdpProtocolClassifier.cs" Link="UdpProtocolClassifier.cs" />
+    <Compile Include="..\TlsMitm\UdpFlowTable.cs" Link="UdpFlowTable.cs" />
+    <Compile Include="..\TlsMitm\UdpPcapWriter.cs" Link="UdpPcapWriter.cs" />
+    <Compile Include="..\TlsMitm\UdpInterceptor.cs" Link="UdpInterceptor.cs" />
+    <Compile Include="..\TlsMitm\IUdpPacketInterceptor.cs" Link="IUdpPacketInterceptor.cs" />
+    <Compile Include="..\TlsMitm\UdpBackendRules.cs" Link="UdpBackendRules.cs" />
+    <Compile Include="..\TlsMitm\QuicSignature.cs" Link="QuicSignature.cs" />
     <!-- ConsoleClose travels the same way: it is the one stop that no exit handler of either program sees,
          and both of them add a firewall rule that has to outlive the decision to end the run. -->
     <Compile Include="..\TlsMitm\ConsoleClose.cs" Link="ConsoleClose.cs" />

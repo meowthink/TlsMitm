@@ -372,8 +372,10 @@ if (nat66On)
 }
 
 var table = new NatTable(wan.Addr, lan.Addr, lan.Mask, udpIdle: udpIdle, localPorts: localPorts.Held);
+using var udpPolicy = new RouterUdpPolicy();
 Console.WriteLine($"[Router] NAT: UDP mapping timer {(int)udpIdle.TotalSeconds}s, " +
                   "mapped ports preserve the internal port's parity, and a port this host holds is never mapped");
+Console.WriteLine("[Router] UDP policy: QUIC Drop runs inside the Forward loop before NAT");
 table.Expired += (key, natPort, idle) =>
     Console.WriteLine($"[Router] EXPIRE proto={key.Proto} {NatTable.FormatAddress(key.ClientIp)}:{key.ClientPort} nat={natPort} idle={idle.TotalMinutes:0.#}min");
 
@@ -1549,6 +1551,7 @@ using (divert)
             // fragments rewritten from their datagram's first one, frag counts those forwarded as they
             // arrived because no first fragment of theirs came this way.
             Console.WriteLine($"[Router] recv={received} snat={table.Snats} dnat={table.Dnats} flows={table.FlowCount} " +
+                              $"udp={udpPolicy.Received}/{udpPolicy.Dropped}/{udpPolicy.Modified} " +
                               $"local={table.LocalDest} wrongif={table.WrongIf} frag={table.Fragments} " +
                               $"fragmap={table.FragmentRewrites} " +
                               $"otherproto={table.UnmappedProtocol} icmperr={table.IcmpErrors} " +
@@ -1616,6 +1619,22 @@ using (divert)
 
                 var addr = (Address*)addrBuf;
                 var packet = new Span<byte>((void*)packetBuf, recvLen);
+                var udpAction = udpPolicy.Apply(packet, recvLen, addr->IfIdx, addr, out var udpLen);
+                if (udpAction == RouterUdpAction.Drop)
+                    continue;
+                if (udpAction == RouterUdpAction.SendTaken)
+                {
+                    divert.CalcChecksums((void*)packetBuf, udpLen, addr);
+                    if (!divert.Send((void*)packetBuf, udpLen, null, addr))
+                        Console.WriteLine($"[Router] UDP taken reinjection failed, error {Marshal.GetLastWin32Error()}");
+                    continue;
+                }
+                if (udpAction == RouterUdpAction.PassModified)
+                {
+                    recvLen = udpLen;
+                    packet = packet[..recvLen];
+                    divert.CalcChecksums((void*)packetBuf, recvLen, addr);
+                }
                 // IPv6 reaches this line with --nat64 or --nat66, which widen the filter above to ask
                 // about it. NAT64 decides first for its translation prefix; NAT66 then handles the fixed
                 // ULA realm. Everything neither table takes goes back untouched for Windows' own forwarding,
